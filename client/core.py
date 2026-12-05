@@ -1,12 +1,15 @@
 """Yakishi Terminal Chat — background service (core).
 
-Holds the relay connection (WebSocket over TLS), encrypts and decrypts messages, keeps the encrypted
-history and shows a notification when a message arrives while no chat window
-is open. The chat window talks to it over an authenticated local socket.
+Holds the relay connection (WebSocket over TLS), encrypts and decrypts messages,
+keeps the encrypted history and shows a notification when a message arrives
+while no chat window is open on that room.
 """
 import base64
+import contextlib
 import hashlib
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import secrets
@@ -19,21 +22,35 @@ from cryptography.fernet import Fernet, InvalidToken
 from websockets.sync.client import connect
 
 try:
-    from win10toast import ToastNotifier
+    from winotify import Notification
 except Exception:                         # bildirimler isteğe bağlı
-    ToastNotifier = None
+    Notification = None
 
-APP_DIR = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'Yakishi', 'Terminal_Chat')
+
+def _default_app_dir():
+    return os.environ.get('YAKISHI_APP_DIR') or os.path.join(
+        os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'),
+        'Yakishi',
+        'Terminal_Chat',
+    )
+
+
+APP_DIR = _default_app_dir()
 CONFIG_PATH = os.path.join(APP_DIR, 'config.json')
+CONTACTS_PATH = os.path.join(APP_DIR, 'contacts.dat')
 DB_PATH = os.path.join(APP_DIR, 'history.db')
 TOKEN_PATH = os.path.join(APP_DIR, 'ipc.token')
+LOG_PATH = os.path.join(APP_DIR, 'core.log')
 
 RELAY_URL = os.environ.get('YAKISHI_RELAY', 'wss://terminal-chat-t08h.onrender.com')
 IPC_HOST = '127.0.0.1'                    # Güvenlik: sadece bu bilgisayara açık
 IPC_PORT = int(os.environ.get('YAKISHI_IPC_PORT', 65432))
+OPEN_TIMEOUT = float(os.environ.get('YAKISHI_OPEN_TIMEOUT', 45))
+NO_PROXY = os.environ.get('YAKISHI_NO_PROXY', '').strip().lower() in ('1', 'true', 'yes')
 
 KDF_SALT = b'yakishi-terminal-chat/v2'
 MESSAGE_TTL = 10 * 60                     # 10 dakikadan eski paketler reddedilir (tekrar oynatma koruması)
+HISTORY_LIMIT = 100
 MAX_TEXT = 2000
 MAX_LINE = 64 * 1024
 COLORS = {"RED", "GREEN", "YELLOW", "BLUE", "CYAN", "MAGENTA", "WHITE"}
@@ -42,7 +59,7 @@ COLORS = {"RED", "GREEN", "YELLOW", "BLUE", "CYAN", "MAGENTA", "WHITE"}
 _UNSAFE = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
 
 
-def clean(value, limit):
+def clean(value, limit=MAX_TEXT):
     if not isinstance(value, str):
         return ''
     return _UNSAFE.sub('', value).strip()[:limit]
@@ -54,31 +71,106 @@ def derive_session(password):
     Oda kimliği de aynı yavaş türetmeden geldiği için, röleyi izleyen biri parolayı
     hızlıca deneme yanılma ile bulamaz.
     """
-    raw = hashlib.scrypt(password.encode('utf-8'), salt=KDF_SALT, n=2 ** 15, r=8, p=1,
-                         dklen=64, maxmem=64 * 1024 * 1024)
+    raw = hashlib.scrypt(
+        password.encode('utf-8'),
+        salt=KDF_SALT,
+        n=2 ** 15,
+        r=8,
+        p=1,
+        dklen=64,
+        maxmem=64 * 1024 * 1024,
+    )
     cipher = Fernet(base64.urlsafe_b64encode(raw[:32]))
     room_id = hashlib.sha256(b'room-id' + raw[32:]).hexdigest()
     return cipher, room_id
 
 
+def _dpapi_unprotect(data):
+    """Decrypts DPAPI-protected bytes on Windows; returns None on failure or non-Windows."""
+    if os.name != 'nt':
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    buf = ctypes.create_string_buffer(data, len(data))
+    blob_in = Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    blob_out = Blob()
+    if not crypt32.CryptUnprotectData(
+        ctypes.byref(blob_in), None, None, None, None, 0x01, ctypes.byref(blob_out)
+    ):
+        raise ctypes.WinError()
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+
+
 class YakishiCore:
-    def __init__(self):
-        os.makedirs(APP_DIR, exist_ok=True)
-        self.cipher = None
-        self.room_hash = None
+    def __init__(self, app_dir=None, relay_url=None, ipc_port=None):
+        self.app_dir = app_dir or _default_app_dir()
+        self.config_path = os.path.join(self.app_dir, 'config.json')
+        self.contacts_path = os.path.join(self.app_dir, 'contacts.dat')
+        self.db_path = os.path.join(self.app_dir, 'history.db')
+        self.token_path = os.path.join(self.app_dir, 'ipc.token')
+        self.log_path = os.path.join(self.app_dir, 'core.log')
+
+        self.relay_url = relay_url or os.environ.get('YAKISHI_RELAY', RELAY_URL)
+        self.ipc_port = int(ipc_port if ipc_port is not None else os.environ.get('YAKISHI_IPC_PORT', IPC_PORT))
+
+        os.makedirs(self.app_dir, exist_ok=True)
+        self.logger, self._log_handler = self._setup_logger()
+
+        self.state_lock = threading.Lock()
+        self._session_cache = {}          # password -> (cipher, room_hash)
+        self.rooms_map = {}               # room_hash -> (cipher, label)
+        self.active_room = None
+        self.room_peers = {}              # room_hash -> peer count
+        self.relay_connected = False
+        self.relay_error = None
+        self.relay_version = None
+        self._outdated_warned = False
+
         self.cli_conn = None
         self.cli_lock = threading.Lock()
         self.ws = None
         self.ws_lock = threading.Lock()
-        self.toaster = ToastNotifier() if ToastNotifier else None
+        self.db_lock = threading.Lock()
+        self.notify_lock = threading.Lock()
+        self.reconnect_event = threading.Event()
+        self.ipc_server = None
         self.running = True
         self.ipc_token = secrets.token_hex(32)
+        self._has_unique_idx = False
+        self._last_skew_warn = 0.0
         self.init_db()
+
+    def _setup_logger(self):
+        logger = logging.getLogger(f"yakishi.core.{id(self)}")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        handler = RotatingFileHandler(self.log_path, maxBytes=512 * 1024, backupCount=2, encoding='utf-8')
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(handler)
+        return logger, handler
+
+    def _close_logger(self):
+        if self._log_handler:
+            try:
+                self.logger.removeHandler(self._log_handler)
+                self._log_handler.close()
+            except Exception:
+                pass
+            self._log_handler = None
 
     # ---------------------------------------------------------------- storage
     def load_config(self):
         try:
-            with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+            with open(self.config_path, 'r', encoding='utf-8') as f:
                 cfg = json.load(f)
         except Exception:
             cfg = {}
@@ -87,69 +179,183 @@ class YakishiCore:
         return name, color
 
     def db(self):
-        return sqlite3.connect(DB_PATH)
+        return sqlite3.connect(self.db_path, timeout=10)
 
     def init_db(self):
-        with self.db() as conn:
-            conn.execute('''CREATE TABLE IF NOT EXISTS messages
-                            (id INTEGER PRIMARY KEY AUTOINCREMENT, room_hash TEXT, sender TEXT,
-                             content TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)''')
-            try:
-                conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS ux_messages ON messages(room_hash, content)')
-            except sqlite3.DatabaseError:
-                pass
+        with self.db_lock:
+            with contextlib.closing(self.db()) as conn:
+                with conn:
+                    conn.execute(
+                        '''CREATE TABLE IF NOT EXISTS messages
+                           (id INTEGER PRIMARY KEY AUTOINCREMENT, room_hash TEXT, sender TEXT,
+                            content TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)'''
+                    )
+                    try:
+                        conn.execute(
+                            'CREATE UNIQUE INDEX IF NOT EXISTS ux_messages ON messages(room_hash, content)'
+                        )
+                        self._has_unique_idx = True
+                    except sqlite3.DatabaseError as exc:
+                        self._has_unique_idx = False
+                        self.logger.warning("Unique index oluşturulamadı, yedek tekrar kontrolü aktif: %s", exc)
 
-    def store(self, token):
+    def store(self, room_hash, token):
         """Şifreli paketi geçmişe yazar. Aynı paket daha önce görüldüyse False döner."""
-        with self.db() as conn:
-            seen = conn.execute('SELECT 1 FROM messages WHERE room_hash = ? AND content = ?',
-                                (self.room_hash, token)).fetchone()
-            if seen:
-                return False
-            conn.execute('INSERT INTO messages (room_hash, sender, content) VALUES (?, ?, ?)',
-                         (self.room_hash, '', token))
-        return True
+        with self.db_lock:
+            with contextlib.closing(self.db()) as conn:
+                with conn:
+                    if self._has_unique_idx:
+                        cur = conn.execute(
+                            'INSERT OR IGNORE INTO messages (room_hash, sender, content) VALUES (?, ?, ?)',
+                            (room_hash, '', token),
+                        )
+                        return cur.rowcount > 0
+                    seen = conn.execute(
+                        'SELECT 1 FROM messages WHERE room_hash = ? AND content = ?',
+                        (room_hash, token),
+                    ).fetchone()
+                    if seen:
+                        return False
+                    conn.execute(
+                        'INSERT INTO messages (room_hash, sender, content) VALUES (?, ?, ?)',
+                        (room_hash, '', token),
+                    )
+                    return True
 
-    def history(self):
-        with self.db() as conn:
-            rows = conn.execute('SELECT content FROM messages WHERE room_hash = ? ORDER BY id ASC',
-                                (self.room_hash,)).fetchall()
-        for (token,) in rows:
-            body = self.open_token(token, ttl=None)
+    def history(self, room_hash, cipher, limit=HISTORY_LIMIT):
+        with self.db_lock:
+            with contextlib.closing(self.db()) as conn:
+                rows = conn.execute(
+                    'SELECT content FROM messages WHERE room_hash = ? ORDER BY id DESC LIMIT ?',
+                    (room_hash, int(limit)),
+                ).fetchall()
+        items = []
+        for (token,) in reversed(rows):
+            body, _ = self.open_token(cipher, token, ttl=None)
             if body:
-                yield body
+                items.append(body)
+        return items
+
+    def _get_session(self, password):
+        with self.state_lock:
+            cached = self._session_cache.get(password)
+        if cached:
+            return cached
+        session = derive_session(password)
+        with self.state_lock:
+            self._session_cache[password] = session
+        return session
+
+    def _load_saved_contacts(self):
+        if not os.path.exists(self.contacts_path):
+            return {}
+        try:
+            with open(self.contacts_path, 'rb') as f:
+                raw = _dpapi_unprotect(f.read())
+            if raw is None:
+                return {}
+            data = json.loads(raw.decode('utf-8'))
+            if isinstance(data, dict):
+                return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and v}
+        except Exception as exc:
+            self.logger.warning("Kayıtlı rehber arka planda yüklenemedi: %s", exc)
+        return {}
+
+    def sync_saved_contacts(self):
+        contacts = self._load_saved_contacts()
+        if not contacts:
+            return
+        new_map = {}
+        for label, password in contacts.items():
+            cipher, room_hash = self._get_session(password)
+            new_map[room_hash] = (cipher, clean(label, 40) or 'Sohbet')
+        with self.state_lock:
+            # Keep active_room if it wasn't saved (e.g., direct/ephemeral auth)
+            if self.active_room and self.active_room in self.rooms_map and self.active_room not in new_map:
+                new_map[self.active_room] = self.rooms_map[self.active_room]
+            self.rooms_map = new_map
+        self.subscribe_all_rooms()
 
     # ---------------------------------------------------------------- crypto
-    def seal(self, text):
+    def seal(self, cipher, text):
         name, color = self.load_config()
         body = {"sender": name, "color": color, "text": clean(text, MAX_TEXT), "n": secrets.token_hex(8)}
-        return self.cipher.encrypt(json.dumps(body).encode('utf-8')).decode('ascii')
+        return cipher.encrypt(json.dumps(body).encode('utf-8')).decode('ascii')
 
-    def open_token(self, token, ttl=MESSAGE_TTL):
+    def open_token(self, cipher, token, ttl=MESSAGE_TTL):
+        token_bytes = token.encode('ascii', errors='ignore')
         try:
-            data = self.cipher.decrypt(token.encode('ascii'), ttl=ttl)
+            data = cipher.decrypt(token_bytes, ttl=ttl)
             body = json.loads(data.decode('utf-8'))
-        except (InvalidToken, ValueError, UnicodeError, AttributeError):
-            return None
+            err = None
+        except InvalidToken:
+            if ttl is not None:
+                try:
+                    cipher.decrypt(token_bytes, ttl=None)
+                    msg_ts = cipher.extract_timestamp(token_bytes)
+                    if msg_ts - time.time() > 60:
+                        return None, "clock_skew"
+                    return None, "expired"
+                except Exception:
+                    pass
+            return None, "invalid"
+        except (ValueError, UnicodeError, AttributeError):
+            return None, "invalid"
+
         if not isinstance(body, dict):
-            return None
+            return None, "invalid"
         text = clean(body.get('text'), MAX_TEXT)
         if not text:
-            return None
+            return None, "invalid"
         color = body.get('color') if body.get('color') in COLORS else 'WHITE'
-        return {"sender": clean(body.get('sender'), 20) or '?', "color": color, "content": text}
+        try:
+            ts = int(cipher.extract_timestamp(token_bytes))
+        except Exception:
+            ts = int(time.time())
+        return {
+            "sender": clean(body.get('sender'), 20) or '?',
+            "color": color,
+            "content": text,
+            "ts": ts,
+        }, err
+
+    # ---------------------------------------------------------------- notify
+    def show_notification(self, title, message):
+        if not Notification:
+            return
+        with self.notify_lock:
+            try:
+                toast = Notification(app_id="Yakishi Terminal Chat", title=title, msg=message, duration="short")
+                toast.show()
+            except Exception as exc:
+                self.logger.debug("Masaüstü bildirimi gösterilemedi: %s", exc)
 
     # ---------------------------------------------------------------- chat window (IPC)
     def send_to_cli(self, data):
+        payload = (json.dumps(data) + "\n").encode('utf-8')
         with self.cli_lock:
             if not self.cli_conn:
                 return False
             try:
-                self.cli_conn.sendall((json.dumps(data) + "\n").encode('utf-8'))
+                self.cli_conn.sendall(payload)
                 return True
             except OSError:
                 self.cli_conn = None
                 return False
+
+    def _status_snapshot(self):
+        with self.state_lock:
+            room = self.active_room
+            peers = self.room_peers.get(room, 0) if room else None
+            return {
+                "type": "status",
+                "connected": self.relay_connected,
+                "peers": peers,
+                "relay_error": self.relay_error,
+                "relay_url": self.relay_url,
+                "version": self.relay_version,
+                "room": room[:8] if room else None,
+            }
 
     def open_ipc(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -158,34 +364,42 @@ class YakishiCore:
             server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         else:
             server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind((IPC_HOST, IPC_PORT))   # ikinci bir core burada hata verip kapanır
-        server.listen(2)
-        # Belirteç sadece port gerçekten alındıktan sonra yazılır,
-        # böylece yanlışlıkla açılan ikinci bir core çalışanın belirtecini ezemez.
-        with open(TOKEN_PATH, 'w', encoding='utf-8') as f:
+        server.bind((IPC_HOST, self.ipc_port))   # ikinci bir core burada hata verip kapanır
+
+        # Belirteci port alındıktan hemen sonra, listen() öncesinde atomik yaz.
+        tmp_token = self.token_path + '.tmp'
+        with open(tmp_token, 'w', encoding='utf-8') as f:
             f.write(self.ipc_token)
+        os.replace(tmp_token, self.token_path)
+
+        server.listen(4)
+        self.ipc_server = server
         return server
 
     def serve_ipc(self, server):
         while self.running:
-            conn, _ = server.accept()
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                break
             threading.Thread(target=self.manage_cli, args=(conn,), daemon=True).start()
 
     def manage_cli(self, conn):
-        buffer = ""
+        buffer = b""
         authed = False
         conn.settimeout(10)                   # tanışma 10 sn içinde olmalı
         try:
-            while True:
+            while self.running:
                 data = conn.recv(4096)
                 if not data:
                     break
-                buffer += data.decode('utf-8', errors='ignore')
-                if len(buffer) > MAX_LINE:
+                buffer += data
+                if len(buffer) > MAX_LINE * 2:
                     break
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
+                while b"\n" in buffer:
+                    raw_line, buffer = buffer.split(b"\n", 1)
                     try:
+                        line = raw_line.decode('utf-8', errors='replace')
                         packet = json.loads(line)
                     except ValueError:
                         continue
@@ -193,7 +407,6 @@ class YakishiCore:
                         continue
 
                     if not authed:
-                        # İlk satır, core'un dosyaya yazdığı gizli belirteç olmalı.
                         token = packet.get("token")
                         if packet.get("type") != "hello" or not isinstance(token, str) \
                                 or not secrets.compare_digest(token, self.ipc_token):
@@ -201,30 +414,86 @@ class YakishiCore:
                         authed = True
                         conn.settimeout(None)
                         with self.cli_lock:
-                            if self.cli_conn and self.cli_conn is not conn:
+                            old_conn = self.cli_conn
+                            if old_conn and old_conn is not conn:
                                 try:
-                                    self.cli_conn.close()
+                                    old_conn.sendall(
+                                        (json.dumps({
+                                            "type": "system",
+                                            "content": "Başka bir terminal penceresi bağlandığı için bu pencere kapatıldı.",
+                                        }) + "\n").encode('utf-8')
+                                    )
+                                except OSError:
+                                    pass
+                                try:
+                                    old_conn.close()
                                 except OSError:
                                     pass
                             self.cli_conn = conn
+                        snap = self._status_snapshot()
+                        self.send_to_cli({
+                            "type": "hello_ok",
+                            "relay_connected": snap["connected"],
+                            "relay_error": snap["relay_error"],
+                            "relay_url": snap["relay_url"],
+                            "version": snap["version"],
+                        })
                         continue
 
-                    if packet.get("type") == "auth" and isinstance(packet.get("password"), str):
-                        self.cipher, self.room_hash = derive_session(packet["password"])
-                        self.join_room()
-                        for body in self.history():
+                    kind = packet.get("type")
+                    if kind == "auth" and isinstance(packet.get("password"), str):
+                        label = clean(packet.get("label") or "", 40) or "Sohbet"
+                        cipher, room_hash = self._get_session(packet["password"])
+                        with self.state_lock:
+                            self.rooms_map[room_hash] = (cipher, label)
+                            self.active_room = room_hash
+                            is_connected = self.relay_connected
+                        if is_connected:
+                            self.join_room(room_hash, keep_others=True)
+                        else:
+                            self.reconnect_event.set()
+                        for body in self.history(room_hash, cipher):
                             self.send_to_cli({"type": "history", **body})
-                        self.send_to_cli({"type": "system", "content": "Oda bağlantısı kuruldu."})
+                        self.send_to_cli(self._status_snapshot())
 
-                    elif packet.get("type") == "chat" and self.cipher:
+                    elif kind == "leave_chat":
+                        with self.state_lock:
+                            self.active_room = None
+
+                    elif kind == "chat":
+                        with self.state_lock:
+                            room_hash = self.active_room
+                            entry = self.rooms_map.get(room_hash) if room_hash else None
+                        if not room_hash or not entry:
+                            continue
+                        cipher, _ = entry
                         text = clean(packet.get("content"), MAX_TEXT)
                         if not text:
                             continue
-                        token = self.seal(text)
-                        if self.relay_send({"type": "msg", "payload": token}):
-                            self.store(token)
+                        name, color = self.load_config()
+                        body_preview = {"sender": name, "color": color, "content": text, "ts": int(time.time())}
+                        token = self.seal(cipher, text)
+                        if self.relay_send({"type": "msg", "room": room_hash, "payload": token}):
+                            self.store(room_hash, token)
+                            self.send_to_cli({"type": "sent", "ok": True, **body_preview})
                         else:
-                            self.send_to_cli({"type": "system", "content": "Bağlantı yok, mesaj gönderilemedi."})
+                            self.send_to_cli({
+                                "type": "sent",
+                                "ok": False,
+                                "error": "Sunucu bağlantısı yok, mesaj gönderilemedi.",
+                                **body_preview,
+                            })
+
+                    elif kind == "reload_contacts":
+                        threading.Thread(target=self.sync_saved_contacts, daemon=True).start()
+
+                    elif kind == "status":
+                        self.send_to_cli(self._status_snapshot())
+
+                    elif kind == "shutdown":
+                        self.send_to_cli({"type": "system", "content": "Core servisi kapatılıyor."})
+                        self.stop()
+                        return
         except (OSError, socket.timeout):
             pass
         finally:
@@ -244,12 +513,45 @@ class YakishiCore:
             try:
                 self.ws.send(json.dumps(packet))
                 return True
-            except Exception:
+            except Exception as exc:
+                self.logger.warning("Röle gönderim hatası: %s", exc)
                 return False
 
-    def join_room(self):
-        if self.room_hash:
-            self.relay_send({"type": "join", "room": self.room_hash})
+    def join_room(self, room_hash, keep_others=True):
+        if room_hash:
+            return self.relay_send({"type": "join", "room": room_hash, "keep_others": keep_others})
+        return False
+
+    def subscribe_all_rooms(self):
+        with self.state_lock:
+            rooms = list(self.rooms_map.keys())
+            active = self.active_room
+        if rooms:
+            self.relay_send({"type": "subscribe", "rooms": rooms})
+        if active and active in rooms:
+            self.relay_send({"type": "join", "room": active, "keep_others": True})
+
+    def _check_relay_ack(self, ws_ref):
+        with self.ws_lock:
+            still_same = self.ws is ws_ref
+        if not still_same or not self.running:
+            return
+        with self.state_lock:
+            has_ver = self.relay_version is not None
+            already_warned = self._outdated_warned
+            if not has_ver and not already_warned:
+                self._outdated_warned = True
+                self.relay_error = "Sunucudan sürüm/oda onayı alınamadı (eski röle sürümü olabilir)."
+        if not has_ver and not already_warned:
+            self.logger.warning(
+                "Röle sunucusundan (%s) 4 saniye içinde ping/oda onayı gelmedi; sunucu eski olabilir.",
+                self.relay_url,
+            )
+            self.send_to_cli({
+                "type": "system",
+                "content": "Uyarı: Röle sunucusundan onay alınamıyor; sunucuda eski sürüm çalışıyor olabilir.",
+            })
+            self.send_to_cli(self._status_snapshot())
 
     def on_packet(self, raw):
         if not isinstance(raw, str) or len(raw) > MAX_LINE:
@@ -258,42 +560,221 @@ class YakishiCore:
             packet = json.loads(raw)
         except ValueError:
             return
-        if not isinstance(packet, dict) or packet.get("type") != "msg" or not self.cipher:
+        if not isinstance(packet, dict):
             return
+
+        kind = packet.get("type")
+
+        if kind == "pong":
+            ver = packet.get("version")
+            with self.state_lock:
+                self.relay_version = ver if isinstance(ver, str) else "2.1"
+                self.relay_error = None
+            return
+
+        if kind == "joined":
+            room = packet.get("room")
+            peers = packet.get("peers")
+            ver = packet.get("version")
+            send_status = False
+            with self.state_lock:
+                self.relay_version = ver if isinstance(ver, str) else "2.1"
+                self.relay_error = None
+                if isinstance(room, str) and isinstance(peers, int):
+                    self.room_peers[room] = peers
+                send_status = (room == self.active_room)
+            if send_status:
+                self.send_to_cli(self._status_snapshot())
+            return
+
+        if kind == "subscribed":
+            rooms_info = packet.get("rooms")
+            ver = packet.get("version")
+            send_status = False
+            with self.state_lock:
+                self.relay_version = ver if isinstance(ver, str) else "2.1"
+                self.relay_error = None
+                if isinstance(rooms_info, dict):
+                    for r_id, count in rooms_info.items():
+                        if isinstance(r_id, str) and isinstance(count, int):
+                            self.room_peers[r_id] = count
+                send_status = self.active_room is not None
+            if send_status:
+                self.send_to_cli(self._status_snapshot())
+            return
+
+        if kind == "presence":
+            room = packet.get("room")
+            peers = packet.get("peers")
+            send_status = False
+            with self.state_lock:
+                if isinstance(room, str) and isinstance(peers, int):
+                    self.room_peers[room] = peers
+                send_status = (room == self.active_room)
+            if send_status:
+                self.send_to_cli(self._status_snapshot())
+            return
+
+        if kind == "error":
+            msg = clean(packet.get("message") or "Sunucu hatası", 120)
+            self.logger.warning("Röle hata paketi: %s", msg)
+            self.send_to_cli({"type": "system", "content": f"Sunucu uyarısı: {msg}"})
+            return
+
+        if kind != "msg":
+            return
+
         token = packet.get("payload")
         if not isinstance(token, str):
             return
-        body = self.open_token(token)          # yanlış odadan, bozuk ya da eski paket → None
-        if not body or not self.store(token):   # store False → daha önce görülmüş (tekrar)
+
+        pkt_room = packet.get("room")
+        with self.state_lock:
+            candidates = []
+            if isinstance(pkt_room, str) and pkt_room in self.rooms_map:
+                cipher, label = self.rooms_map[pkt_room]
+                candidates.append((pkt_room, cipher, label))
+            else:
+                if self.active_room and self.active_room in self.rooms_map:
+                    c, lbl = self.rooms_map[self.active_room]
+                    candidates.append((self.active_room, c, lbl))
+                for r_id, (c, lbl) in self.rooms_map.items():
+                    if r_id != self.active_room:
+                        candidates.append((r_id, c, lbl))
+
+        matched_room = None
+        matched_label = None
+        body = None
+        saw_skew = False
+
+        for r_id, cipher, label in candidates:
+            parsed, err = self.open_token(cipher, token)
+            if parsed:
+                matched_room = r_id
+                matched_label = label
+                body = parsed
+                break
+            if err == "clock_skew":
+                saw_skew = True
+
+        if not body:
+            if saw_skew and (time.monotonic() - self._last_skew_warn > 15):
+                self._last_skew_warn = time.monotonic()
+                self.logger.warning("Saat farkı (>60 sn) nedeniyle gelen şifreli paket reddedildi.")
+                self.send_to_cli({
+                    "type": "system",
+                    "content": "Saat farkı uyarısı: Karşı bilgisayarla sistem saati 60 sn'den fazla farklı olduğu için mesaj reddedildi.",
+                })
             return
-        if not self.send_to_cli({"type": "chat", **body}) and self.toaster:
-            self.toaster.show_toast("Yakishi Chat", f"{body['sender']}: Yeni mesaj", duration=5, threaded=True)
+
+        if not self.store(matched_room, token):   # store False → daha önce görülmüş (tekrar)
+            return
+
+        with self.state_lock:
+            viewing_room = (self.active_room == matched_room)
+
+        if viewing_room and self.send_to_cli({"type": "chat", **body}):
+            return
+
+        title = f"Yakishi Chat — {matched_label}" if matched_label else "Yakishi Chat"
+        self.show_notification(title, f"{body['sender']}: {body['content'][:100]}")
 
     def handle_remote(self):
         delay = 2
         while self.running:
+            ws_ref = None
+            ack_timer = None
             try:
-                # wss:// → bağlantı TLS ile şifreli; WebSocket kendi ping'leriyle canlı kalır
-                with connect(RELAY_URL, open_timeout=20, ping_interval=25, ping_timeout=20,
-                             max_size=MAX_LINE) as ws:
+                connect_kwargs = {
+                    "open_timeout": OPEN_TIMEOUT,
+                    "ping_interval": 25,
+                    "ping_timeout": 20,
+                    "max_size": MAX_LINE,
+                }
+                if NO_PROXY or self.relay_url.startswith(("ws://127.0.0.1", "ws://localhost")):
+                    connect_kwargs["proxy"] = None
+
+                with connect(self.relay_url, **connect_kwargs) as ws:
+                    ws_ref = ws
                     with self.ws_lock:
                         self.ws = ws
+                    with self.state_lock:
+                        self.relay_connected = True
+                        self.relay_error = None
+                        self.relay_version = None
+                        self._outdated_warned = False
                     delay = 2
-                    self.join_room()
+                    self.logger.info("Röleye bağlanıldı: %s", self.relay_url)
+                    self.relay_send({"type": "ping"})
+                    self.subscribe_all_rooms()
+                    self.send_to_cli(self._status_snapshot())
+
+                    ack_timer = threading.Timer(4.0, self._check_relay_ack, args=(ws_ref,))
+                    ack_timer.daemon = True
+                    ack_timer.start()
+
                     for raw in ws:
+                        if not self.running:
+                            break
                         self.on_packet(raw)
-            except Exception:
-                pass
+            except Exception as exc:
+                if self.running:
+                    err_text = f"{type(exc).__name__}: {exc}"
+                    self.logger.warning("Röle bağlantısı koptu/kurulamadı (%s): %s", self.relay_url, err_text)
+                    with self.state_lock:
+                        self.relay_error = err_text
             finally:
+                if ack_timer:
+                    ack_timer.cancel()
                 with self.ws_lock:
                     self.ws = None
-            time.sleep(delay)
+                with self.state_lock:
+                    was_connected = self.relay_connected
+                    self.relay_connected = False
+                    self.room_peers.clear()
+                if was_connected or self.relay_error:
+                    self.send_to_cli(self._status_snapshot())
+
+            if not self.running:
+                break
+            self.reconnect_event.wait(delay)
+            self.reconnect_event.clear()
             delay = min(delay * 2, 60)          # bağlantı yoksa giderek daha seyrek dene
+
+    def stop(self):
+        self.running = False
+        self.reconnect_event.set()
+        with self.ws_lock:
+            if self.ws:
+                try:
+                    self.ws.close()
+                except Exception:
+                    pass
+                self.ws = None
+        if self.ipc_server:
+            try:
+                self.ipc_server.close()
+            except OSError:
+                pass
+            self.ipc_server = None
+        with self.cli_lock:
+            if self.cli_conn:
+                try:
+                    self.cli_conn.close()
+                except OSError:
+                    pass
+                self.cli_conn = None
+        self._close_logger()
 
     def start(self):
         server = self.open_ipc()
+        self.logger.info("YakishiCore başlatıldı (IPC=%s:%d, relay=%s)", IPC_HOST, self.ipc_port, self.relay_url)
+        threading.Thread(target=self.sync_saved_contacts, daemon=True).start()
         threading.Thread(target=self.handle_remote, daemon=True).start()
-        self.serve_ipc(server)
+        try:
+            self.serve_ipc(server)
+        finally:
+            self.stop()
 
 
 if __name__ == "__main__":

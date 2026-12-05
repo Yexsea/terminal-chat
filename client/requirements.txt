@@ -1,0 +1,5 @@
+colorama>=0.4.6
+cryptography>=42
+websockets>=15
+# Optional Windows toast notifications:
+# winotify>=1.1

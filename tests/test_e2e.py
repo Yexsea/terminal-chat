@@ -1,0 +1,341 @@
+"""End-to-end and unit tests for Yakishi Terminal Chat."""
+import ast
+import asyncio
+import http.client
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import connect as ws_connect
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CLIENT_DIR = os.path.join(ROOT_DIR, "client")
+for p in (ROOT_DIR, CLIENT_DIR):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import core  # noqa: E402
+import server  # noqa: E402
+
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class RelayHarness:
+    """Runs server.py on an ephemeral localhost port inside a background thread."""
+
+    def __init__(self):
+        self.port = _free_port()
+        self.state = server.RelayState()
+        self.loop = None
+        self.ws_server = None
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        asyncio.run(self._serve())
+
+    async def _serve(self):
+        self.loop = asyncio.get_running_loop()
+        self.ws_server = await server.create_server("127.0.0.1", self.port, state=self.state)
+        self.ready.set()
+        try:
+            await self.ws_server.serve_forever()
+        except asyncio.CancelledError:
+            pass
+
+    def start(self):
+        self.thread.start()
+        if not self.ready.wait(timeout=5):
+            raise RuntimeError("Relay test server did not start in time")
+        return f"ws://127.0.0.1:{self.port}"
+
+    def stop(self):
+        if self.loop and self.ws_server:
+            def _close():
+                self.ws_server.close()
+                for task in asyncio.all_tasks(self.loop):
+                    task.cancel()
+
+            self.loop.call_soon_threadsafe(_close)
+            self.thread.join(timeout=3)
+
+
+class MockIPCClient:
+    """Minimal authenticated IPC client simulating cli.py against a YakishiCore instance."""
+
+    def __init__(self, port, token_path):
+        self.port = port
+        self.token_path = token_path
+        self.sock = None
+        self._buf = b""
+        self.packets = []
+        self._cond = threading.Condition()
+        self._running = True
+        self._thread = None
+
+    def connect(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if os.path.exists(self.token_path):
+                try:
+                    with open(self.token_path, "r", encoding="utf-8") as f:
+                        token = f.read().strip()
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.connect(("127.0.0.1", self.port))
+                    sock.sendall((json.dumps({"type": "hello", "token": token}) + "\n").encode("utf-8"))
+                    self.sock = sock
+                    self._thread = threading.Thread(target=self._reader, daemon=True)
+                    self._thread.start()
+                    hello_ok = self.wait_for(lambda p: p.get("type") == "hello_ok", timeout=3.0)
+                    if hello_ok:
+                        return hello_ok
+                except OSError:
+                    pass
+            time.sleep(0.05)
+        raise TimeoutError("Could not connect to YakishiCore IPC")
+
+    def _reader(self):
+        while self._running:
+            try:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    break
+                self._buf += chunk
+                while b"\n" in self._buf:
+                    raw_line, self._buf = self._buf.split(b"\n", 1)
+                    pkt = json.loads(raw_line.decode("utf-8"))
+                    with self._cond:
+                        self.packets.append(pkt)
+                        self._cond.notify_all()
+            except Exception:
+                break
+
+    def send(self, packet):
+        self.sock.sendall((json.dumps(packet) + "\n").encode("utf-8"))
+
+    def wait_for(self, predicate, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                for idx, pkt in enumerate(self.packets):
+                    if predicate(pkt):
+                        return self.packets.pop(idx)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._cond.wait(timeout=remaining)
+
+    def close(self):
+        self._running = False
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        if self._thread:
+            self._thread.join(timeout=2)
+
+
+class TestTerminalChatE2E(unittest.TestCase):
+    def setUp(self):
+        self.relay = RelayHarness()
+        self.relay_url = self.relay.start()
+        self.tmp_dirs = []
+        self.cores = []
+        self.clients = []
+
+    def tearDown(self):
+        for cli in self.clients:
+            cli.close()
+        for c in self.cores:
+            c.stop()
+        self.relay.stop()
+        for td in self.tmp_dirs:
+            td.cleanup()
+
+    def _spawn_core(self, username="User"):
+        td = tempfile.TemporaryDirectory()
+        self.tmp_dirs.append(td)
+        with open(os.path.join(td.name, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"username": username, "color": "CYAN"}, f)
+        port = _free_port()
+        instance = core.YakishiCore(app_dir=td.name, relay_url=self.relay_url, ipc_port=port)
+        self.cores.append(instance)
+        t = threading.Thread(target=instance.start, daemon=True)
+        t.start()
+        cli = MockIPCClient(port, instance.token_path)
+        self.clients.append(cli)
+        ack = cli.connect()
+        return instance, cli, t, ack
+
+    def test_setup_does_not_import_colorama_at_top_level(self):
+        setup_path = os.path.join(CLIENT_DIR, "setup.py")
+        with open(setup_path, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=setup_path)
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name, "colorama")
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, "colorama")
+
+    def test_relay_health_check_max_size_and_room_regex(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.relay.port, timeout=3)
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8")
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertIn("Yakishi Relay Alive", body)
+
+        # ROOM_ID must reject trailing newline
+        self.assertIsNone(server.ROOM_ID.match("a" * 64 + "\n"))
+        self.assertIsNotNone(server.ROOM_ID.match("a" * 64))
+
+        # Oversized frame (> 64 KB) must be rejected with 1009
+        with ws_connect(self.relay_url, proxy=None) as ws:
+            ws.send("x" * (70 * 1024))
+            with self.assertRaises(ConnectionClosed) as ctx:
+                ws.recv(timeout=3)
+            self.assertEqual(ctx.exception.code, 1009)
+
+    def test_two_clients_bidirectional_presence_history_and_dedup(self):
+        core_a, cli_a, _, _ = self._spawn_core("Alice")
+        core_b, cli_b, _, _ = self._spawn_core("Bob")
+
+        # Wait until both cores establish WebSocket connection to local relay
+        cli_a.wait_for(lambda p: p.get("type") == "status" and p.get("connected"), timeout=5)
+        cli_b.wait_for(lambda p: p.get("type") == "status" and p.get("connected"), timeout=5)
+
+        secret = "super-secret-shared-password-123"
+        cli_a.send({"type": "auth", "password": secret, "label": "Bob"})
+        status_a0 = cli_a.wait_for(lambda p: p.get("type") == "status" and p.get("peers") == 0, timeout=5)
+        self.assertIsNotNone(status_a0)
+
+        cli_b.send({"type": "auth", "password": secret, "label": "Alice"})
+        status_b1 = cli_b.wait_for(lambda p: p.get("type") == "status" and p.get("peers") == 1, timeout=5)
+        status_a1 = cli_a.wait_for(lambda p: p.get("type") == "status" and p.get("peers") == 1, timeout=5)
+        self.assertIsNotNone(status_b1)
+        self.assertIsNotNone(status_a1)
+
+        # Alice -> Bob
+        cli_a.send({"type": "chat", "content": "Merhaba Bob! Türkçe test: çğıİöşü"})
+        sent_a = cli_a.wait_for(lambda p: p.get("type") == "sent" and p.get("ok") is True, timeout=5)
+        recv_b = cli_b.wait_for(lambda p: p.get("type") == "chat", timeout=5)
+        self.assertIsNotNone(sent_a)
+        self.assertIsNotNone(recv_b)
+        self.assertEqual(recv_b["sender"], "Alice")
+        self.assertEqual(recv_b["content"], "Merhaba Bob! Türkçe test: çğıİöşü")
+        self.assertGreater(recv_b.get("ts", 0), 0)
+
+        # Bob -> Alice
+        cli_b.send({"type": "chat", "content": "Selam Alice, aldım!"})
+        recv_a = cli_a.wait_for(lambda p: p.get("type") == "chat", timeout=5)
+        self.assertIsNotNone(recv_a)
+        self.assertEqual(recv_a["sender"], "Bob")
+        self.assertEqual(recv_a["content"], "Selam Alice, aldım!")
+
+        # History replay on re-auth
+        cli_a.send({"type": "auth", "password": secret, "label": "Bob"})
+        hist_1 = cli_a.wait_for(lambda p: p.get("type") == "history", timeout=5)
+        hist_2 = cli_a.wait_for(lambda p: p.get("type") == "history", timeout=5)
+        self.assertIsNotNone(hist_1)
+        self.assertIsNotNone(hist_2)
+        self.assertEqual({hist_1["sender"], hist_2["sender"]}, {"Alice", "Bob"})
+
+        # Replay deduplication
+        cipher, room_hash = core.derive_session(secret)
+        dup_token = core_a.seal(cipher, "Tekrar testi")
+        self.assertTrue(core_a.store(room_hash, dup_token))
+        self.assertFalse(core_a.store(room_hash, dup_token))
+
+    def test_multi_room_background_delivery_and_utf8_ipc_boundary(self):
+        core_a, cli_a, _, _ = self._spawn_core("Alice")
+        core_b, cli_b, _, _ = self._spawn_core("Bob")
+        cli_a.wait_for(lambda p: p.get("type") == "status" and p.get("connected"), timeout=5)
+        cli_b.wait_for(lambda p: p.get("type") == "status" and p.get("connected"), timeout=5)
+
+        room1_pw = "room-one-password-123456"
+        room2_pw = "room-two-password-123456"
+
+        # Alice registers Room 2 first, then switches active chat to Room 1
+        cli_a.send({"type": "auth", "password": room2_pw, "label": "Room2"})
+        self.assertIsNotNone(cli_a.wait_for(lambda p: p.get("type") == "status" and p.get("room"), timeout=5))
+        cli_a.send({"type": "auth", "password": room1_pw, "label": "Room1"})
+        self.assertIsNotNone(cli_a.wait_for(lambda p: p.get("type") == "status" and p.get("room"), timeout=5))
+
+        # Bob joins Room 2 and sends a message while Alice is viewing Room 1
+        cli_b.send({"type": "auth", "password": room2_pw, "label": "Room2"})
+        self.assertIsNotNone(cli_b.wait_for(lambda p: p.get("type") == "status" and p.get("peers") == 1, timeout=5))
+
+        # Use multi-byte Turkish chars near/beyond 4096-byte boundary across history/IPC
+        long_tr = ("çğıİöşü " * 240).strip()[:1900]
+        cli_b.send({"type": "chat", "content": long_tr})
+        self.assertIsNotNone(cli_b.wait_for(lambda p: p.get("type") == "sent" and p.get("ok"), timeout=5))
+
+        # Alice must store Room 2 message in SQLite even while viewing Room 1
+        _, r2_hash = core.derive_session(room2_pw)
+        r2_cipher, _ = core.derive_session(room2_pw)
+        deadline = time.monotonic() + 5
+        stored = []
+        while time.monotonic() < deadline:
+            stored = core_a.history(r2_hash, r2_cipher)
+            if stored:
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["content"], long_tr)
+
+        # Verify large UTF-8 history replay over IPC arrives intact
+        cli_a.send({"type": "auth", "password": room2_pw, "label": "Room2"})
+        hist = cli_a.wait_for(lambda p: p.get("type") == "history", timeout=5)
+        self.assertIsNotNone(hist)
+        self.assertEqual(hist["content"], long_tr)
+
+    def test_clock_skew_diagnostic_and_clean_shutdown(self):
+        core_a, cli_a, thread_a, _ = self._spawn_core("Alice")
+        cli_a.wait_for(lambda p: p.get("type") == "status" and p.get("connected"), timeout=5)
+
+        pw = "clock-skew-test-password-123"
+        cli_a.send({"type": "auth", "password": pw, "label": "SkewRoom"})
+        self.assertIsNotNone(cli_a.wait_for(lambda p: p.get("type") == "status" and p.get("room"), timeout=5))
+
+        cipher, room_hash = core.derive_session(pw)
+        future_token = cipher.encrypt_at_time(
+            json.dumps({"sender": "Bob", "color": "RED", "text": "Gelecekten selam", "n": "1"}).encode("utf-8"),
+            current_time=int(time.time()) + 120,
+        ).decode("ascii")
+
+        # Inject directly via relay from a raw WebSocket client
+        with ws_connect(self.relay_url, proxy=None) as raw_ws:
+            raw_ws.send(json.dumps({"type": "join", "room": room_hash}))
+            raw_ws.recv(timeout=3)
+            raw_ws.send(json.dumps({"type": "msg", "room": room_hash, "payload": future_token}))
+
+        skew_notice = cli_a.wait_for(
+            lambda p: p.get("type") == "system" and "Saat farkı" in p.get("content", ""),
+            timeout=5,
+        )
+        self.assertIsNotNone(skew_notice)
+
+        # Clean IPC shutdown must terminate YakishiCore thread and free its port
+        ipc_port = core_a.ipc_port
+        cli_a.send({"type": "shutdown"})
+        thread_a.join(timeout=4)
+        self.assertFalse(thread_a.is_alive())
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", ipc_port))
+
+
+if __name__ == "__main__":
+    unittest.main()
