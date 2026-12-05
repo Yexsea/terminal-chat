@@ -73,9 +73,10 @@ TerminalChat
 ```
 
 - **Rehber**: choose a contact number to chat, `S<no>` to delete, `P<no>` to update password
-- **Yeni Kişi/Oda Ekle**: add a contact with a shared password of at least 12 characters (or leave empty to auto-generate one)
-- **Profil Ayarları**: change your display name and color (`RED`, `GREEN`, `YELLOW`, `BLUE`, `CYAN`, `MAGENTA`, `WHITE`)
-- **Bağlantı Durumu**: inspect relay URL, connection state, server version, and log file location
+- **Yeni Kişi / Oda Ekle**: add a contact with a shared password of at least 12 characters (or leave empty to auto-generate one)
+- **Kişi Sil**: dedicated menu to remove saved contacts cleanly
+- **Ayarlar**: change display name, message color (`RED`, `GREEN`, `YELLOW`, `BLUE`, `CYAN`, `MAGENTA`, `WHITE`), relay server URL, desktop notifications, or wake/check relay status
+- **Automatic relay wake-up & keep-alive**: when `TerminalChat` starts, if the relay is sleeping/down it automatically wakes it and notifies you once connected, and keeps sending lightweight HTTP keep-alive pings while `TerminalChat` remains open
 - **Inside chat**:
   - `/geri` or `-back`: return to the main menu
   - `/durum`: refresh relay & peer status

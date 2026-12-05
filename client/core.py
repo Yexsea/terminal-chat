@@ -17,6 +17,9 @@ import socket
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from cryptography.fernet import Fernet, InvalidToken
 from websockets.sync.client import connect
@@ -42,10 +45,12 @@ DB_PATH = os.path.join(APP_DIR, 'history.db')
 TOKEN_PATH = os.path.join(APP_DIR, 'ipc.token')
 LOG_PATH = os.path.join(APP_DIR, 'core.log')
 
-RELAY_URL = os.environ.get('YAKISHI_RELAY', 'wss://terminal-chat-t08h.onrender.com')
+DEFAULT_RELAY_URL = 'wss://terminal-chat-t08h.onrender.com'
+RELAY_URL = os.environ.get('YAKISHI_RELAY', DEFAULT_RELAY_URL)
 IPC_HOST = '127.0.0.1'                    # Güvenlik: sadece bu bilgisayara açık
 IPC_PORT = int(os.environ.get('YAKISHI_IPC_PORT', 65432))
 OPEN_TIMEOUT = float(os.environ.get('YAKISHI_OPEN_TIMEOUT', 45))
+KEEPALIVE_INTERVAL = float(os.environ.get('YAKISHI_KEEPALIVE_INTERVAL', 300))
 NO_PROXY = os.environ.get('YAKISHI_NO_PROXY', '').strip().lower() in ('1', 'true', 'yes')
 
 KDF_SALT = b'yakishi-terminal-chat/v2'
@@ -63,6 +68,13 @@ def clean(value, limit=MAX_TEXT):
     if not isinstance(value, str):
         return ''
     return _UNSAFE.sub('', value).strip()[:limit]
+
+
+def relay_http_url(ws_url):
+    parsed = urllib.parse.urlsplit(ws_url)
+    scheme = 'https' if parsed.scheme == 'wss' else 'http'
+    path = parsed.path or '/'
+    return urllib.parse.urlunsplit((scheme, parsed.netloc, path, parsed.query, ''))
 
 
 def derive_session(password):
@@ -111,7 +123,7 @@ def _dpapi_unprotect(data):
 
 
 class YakishiCore:
-    def __init__(self, app_dir=None, relay_url=None, ipc_port=None):
+    def __init__(self, app_dir=None, relay_url=None, ipc_port=None, keepalive_interval=None):
         self.app_dir = app_dir or _default_app_dir()
         self.config_path = os.path.join(self.app_dir, 'config.json')
         self.contacts_path = os.path.join(self.app_dir, 'contacts.dat')
@@ -119,8 +131,10 @@ class YakishiCore:
         self.token_path = os.path.join(self.app_dir, 'ipc.token')
         self.log_path = os.path.join(self.app_dir, 'core.log')
 
-        self.relay_url = relay_url or os.environ.get('YAKISHI_RELAY', RELAY_URL)
+        self._explicit_relay_url = relay_url
+        self._env_relay_url = os.environ.get('YAKISHI_RELAY')
         self.ipc_port = int(ipc_port if ipc_port is not None else os.environ.get('YAKISHI_IPC_PORT', IPC_PORT))
+        self.keepalive_interval = float(keepalive_interval if keepalive_interval is not None else KEEPALIVE_INTERVAL)
 
         os.makedirs(self.app_dir, exist_ok=True)
         self.logger, self._log_handler = self._setup_logger()
@@ -135,6 +149,10 @@ class YakishiCore:
         self.relay_version = None
         self._outdated_warned = False
 
+        cfg = self.load_config_dict()
+        self.notifications_enabled = cfg['notifications']
+        self.relay_url = self._resolve_relay_url(cfg.get('relay_url'))
+
         self.cli_conn = None
         self.cli_lock = threading.Lock()
         self.ws = None
@@ -142,6 +160,7 @@ class YakishiCore:
         self.db_lock = threading.Lock()
         self.notify_lock = threading.Lock()
         self.reconnect_event = threading.Event()
+        self._keepalive_stop = threading.Event()
         self.ipc_server = None
         self.running = True
         self.ipc_token = secrets.token_hex(32)
@@ -168,15 +187,41 @@ class YakishiCore:
             self._log_handler = None
 
     # ---------------------------------------------------------------- storage
-    def load_config(self):
+    def _resolve_relay_url(self, cfg_relay=None):
+        if self._explicit_relay_url:
+            return self._explicit_relay_url
+        if self._env_relay_url:
+            return self._env_relay_url
+        if isinstance(cfg_relay, str) and cfg_relay.startswith(('ws://', 'wss://')):
+            return cfg_relay.strip()
+        return DEFAULT_RELAY_URL
+
+    def load_config_dict(self):
         try:
             with open(self.config_path, 'r', encoding='utf-8') as f:
                 cfg = json.load(f)
+            if not isinstance(cfg, dict):
+                cfg = {}
         except Exception:
             cfg = {}
         name = clean(cfg.get('username'), 20) or 'Anonim'
         color = cfg.get('color') if cfg.get('color') in COLORS else 'GREEN'
-        return name, color
+        notifications = cfg.get('notifications')
+        if not isinstance(notifications, bool):
+            notifications = True
+        relay_cfg = cfg.get('relay_url')
+        if not (isinstance(relay_cfg, str) and relay_cfg.startswith(('ws://', 'wss://'))):
+            relay_cfg = None
+        return {
+            'username': name,
+            'color': color,
+            'notifications': notifications,
+            'relay_url': relay_cfg,
+        }
+
+    def load_config(self):
+        cfg = self.load_config_dict()
+        return cfg['username'], cfg['color']
 
     def db(self):
         return sqlite3.connect(self.db_path, timeout=10)
@@ -321,7 +366,7 @@ class YakishiCore:
 
     # ---------------------------------------------------------------- notify
     def show_notification(self, title, message):
-        if not Notification:
+        if not Notification or not self.notifications_enabled:
             return
         with self.notify_lock:
             try:
@@ -343,13 +388,14 @@ class YakishiCore:
                 self.cli_conn = None
                 return False
 
-    def _status_snapshot(self):
+    def _status_snapshot(self, just_connected=False):
         with self.state_lock:
             room = self.active_room
             peers = self.room_peers.get(room, 0) if room else None
             return {
                 "type": "status",
                 "connected": self.relay_connected,
+                "just_connected": bool(just_connected),
                 "peers": peers,
                 "relay_error": self.relay_error,
                 "relay_url": self.relay_url,
@@ -487,6 +533,31 @@ class YakishiCore:
                     elif kind == "reload_contacts":
                         threading.Thread(target=self.sync_saved_contacts, daemon=True).start()
 
+                    elif kind == "reload_config":
+                        cfg = self.load_config_dict()
+                        self.notifications_enabled = cfg['notifications']
+                        new_url = self._resolve_relay_url(cfg.get('relay_url'))
+                        url_changed = False
+                        with self.state_lock:
+                            if new_url != self.relay_url:
+                                self.relay_url = new_url
+                                self.relay_error = None
+                                self.relay_version = None
+                                url_changed = True
+                        if url_changed:
+                            self.logger.info("Röle adresi güncellendi: %s", new_url)
+                            with self.ws_lock:
+                                if self.ws:
+                                    try:
+                                        self.ws.close()
+                                    except Exception:
+                                        pass
+                            self.reconnect_event.set()
+                        self.send_to_cli(self._status_snapshot())
+
+                    elif kind == "wake_relay":
+                        threading.Thread(target=self._handle_wake_relay, daemon=True).start()
+
                     elif kind == "status":
                         self.send_to_cli(self._status_snapshot())
 
@@ -506,6 +577,75 @@ class YakishiCore:
                 pass
 
     # ---------------------------------------------------------------- relay
+    def wake_relay_http(self, timeout=15):
+        http_url = relay_http_url(self.relay_url)
+        req = urllib.request.Request(http_url, headers={"User-Agent": "YakishiTerminalChat/2.1"})
+        bypass_proxy = NO_PROXY or http_url.startswith(("http://127.0.0.1", "http://localhost"))
+        try:
+            if bypass_proxy:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                resp = opener.open(req, timeout=timeout)
+            else:
+                resp = urllib.request.urlopen(req, timeout=timeout)
+            with resp:
+                status = getattr(resp, "status", 200)
+                body = resp.read(256).decode("utf-8", errors="ignore").strip()
+            self.logger.info("HTTP uyandırma/canlı tutma yanıtı (%s): %s", http_url, status)
+            return True, status, body, None
+        except urllib.error.HTTPError as exc:
+            self.logger.info("HTTP uyandırma yanıtı (%s): HTTP %s", http_url, exc.code)
+            return False, exc.code, "", f"HTTP {exc.code}"
+        except Exception as exc:
+            err_text = f"{type(exc).__name__}: {exc}"
+            self.logger.warning("HTTP uyandırma hatası (%s): %s", http_url, err_text)
+            return False, None, "", err_text
+
+    def _handle_wake_relay(self):
+        with self.state_lock:
+            already = self.relay_connected
+            ver = self.relay_version
+        if already:
+            self.send_to_cli({
+                "type": "wake_status",
+                "state": "connected",
+                "message": "Sunucu zaten açık ve bağlı.",
+                "version": ver,
+            })
+            return
+
+        self.send_to_cli({
+            "type": "wake_status",
+            "state": "waking",
+            "message": "Sunucu uyandırılıyor (Render yanıtı bekleniyor)...",
+        })
+        ok, code, _, err = self.wake_relay_http(timeout=20)
+        self.reconnect_event.set()
+        if ok:
+            msg = "Sunucu HTTP yanıtı verdi, sohbet bağlantısı kuruluyor..."
+        elif code:
+            msg = f"Sunucu HTTP {code} döndü, WebSocket bağlantısı deneniyor..."
+        else:
+            msg = f"Sunucuya ulaşılmaya çalışılıyor ({err or 'yanıt bekleniyor'})..."
+        self.send_to_cli({
+            "type": "wake_status",
+            "state": "connecting",
+            "http_ok": ok,
+            "http_status": code,
+            "message": msg,
+        })
+
+    def keepalive_loop(self):
+        while self.running and not self._keepalive_stop.wait(self.keepalive_interval):
+            with self.cli_lock:
+                cli_open = self.cli_conn is not None
+            if not cli_open:
+                continue
+            self.wake_relay_http(timeout=15)
+            with self.state_lock:
+                connected = self.relay_connected
+            if not connected:
+                self.reconnect_event.set()
+
     def relay_send(self, packet):
         with self.ws_lock:
             if not self.ws:
@@ -707,7 +847,7 @@ class YakishiCore:
                     self.logger.info("Röleye bağlanıldı: %s", self.relay_url)
                     self.relay_send({"type": "ping"})
                     self.subscribe_all_rooms()
-                    self.send_to_cli(self._status_snapshot())
+                    self.send_to_cli(self._status_snapshot(just_connected=True))
 
                     ack_timer = threading.Timer(4.0, self._check_relay_ack, args=(ws_ref,))
                     ack_timer.daemon = True
@@ -737,12 +877,17 @@ class YakishiCore:
 
             if not self.running:
                 break
-            self.reconnect_event.wait(delay)
+            with self.cli_lock:
+                cli_open = self.cli_conn is not None
+            wait_delay = min(delay, 5) if cli_open else delay
+            self.reconnect_event.wait(wait_delay)
             self.reconnect_event.clear()
-            delay = min(delay * 2, 60)          # bağlantı yoksa giderek daha seyrek dene
+            max_delay = 5 if cli_open else 60
+            delay = min(delay * 2, max_delay)    # TerminalChat açıkken hızlı, kapalıyken giderek seyrek dene
 
     def stop(self):
         self.running = False
+        self._keepalive_stop.set()
         self.reconnect_event.set()
         with self.ws_lock:
             if self.ws:
@@ -771,6 +916,7 @@ class YakishiCore:
         self.logger.info("YakishiCore başlatıldı (IPC=%s:%d, relay=%s)", IPC_HOST, self.ipc_port, self.relay_url)
         threading.Thread(target=self.sync_saved_contacts, daemon=True).start()
         threading.Thread(target=self.handle_remote, daemon=True).start()
+        threading.Thread(target=self.keepalive_loop, daemon=True).start()
         try:
             self.serve_ipc(server)
         finally:

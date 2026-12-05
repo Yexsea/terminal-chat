@@ -123,8 +123,9 @@ def setup_environment(Fore, Style):
     )
     entered = input(Fore.GREEN + prompt + Style.RESET_ALL).strip()[:20]
     username = entered or default_name
+    existing_cfg.update({"username": username, "color": default_color})
     with open(config_path, 'w', encoding='utf-8') as f:
-        json.dump({"username": username, "color": default_color}, f, indent=4)
+        json.dump(existing_cfg, f, indent=4)
 
 
 def register_background_service(Fore):

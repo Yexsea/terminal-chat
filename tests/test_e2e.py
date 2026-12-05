@@ -163,13 +163,19 @@ class TestTerminalChatE2E(unittest.TestCase):
         for td in self.tmp_dirs:
             td.cleanup()
 
-    def _spawn_core(self, username="User"):
+    def _spawn_core(self, username="User", relay_url=None, keepalive_interval=None, use_explicit_relay=True):
         td = tempfile.TemporaryDirectory()
         self.tmp_dirs.append(td)
         with open(os.path.join(td.name, "config.json"), "w", encoding="utf-8") as f:
-            json.dump({"username": username, "color": "CYAN"}, f)
+            json.dump({"username": username, "color": "CYAN", "notifications": False}, f)
         port = _free_port()
-        instance = core.YakishiCore(app_dir=td.name, relay_url=self.relay_url, ipc_port=port)
+        target_relay = self.relay_url if (relay_url is None and use_explicit_relay) else relay_url
+        instance = core.YakishiCore(
+            app_dir=td.name,
+            relay_url=target_relay,
+            ipc_port=port,
+            keepalive_interval=keepalive_interval,
+        )
         self.cores.append(instance)
         t = threading.Thread(target=instance.start, daemon=True)
         t.start()
@@ -335,6 +341,75 @@ class TestTerminalChatE2E(unittest.TestCase):
         self.assertFalse(thread_a.is_alive())
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.bind(("127.0.0.1", ipc_port))
+
+    def test_wake_relay_http_and_keepalive_loop(self):
+        # Test HTTP wake_relay when initially offline, then connecting once relay starts
+        offline_port = _free_port()
+        offline_url = f"ws://127.0.0.1:{offline_port}"
+        core_a, cli_a, _, _ = self._spawn_core("Alice", relay_url=offline_url)
+        cli_a.send({"type": "wake_relay"})
+        waking = cli_a.wait_for(lambda p: p.get("type") == "wake_status" and p.get("state") == "waking", timeout=4)
+        connecting = cli_a.wait_for(lambda p: p.get("type") == "wake_status" and p.get("state") == "connecting", timeout=4)
+        self.assertIsNotNone(waking)
+        self.assertIsNotNone(connecting)
+        self.assertFalse(connecting["http_ok"])
+
+        # Now test live wake_relay_http + keepalive_loop against active RelayHarness
+        core_b, cli_b, _, _ = self._spawn_core("Bob", keepalive_interval=0.25)
+        cli_b.wait_for(lambda p: p.get("type") == "status" and p.get("connected"), timeout=5)
+
+        calls = []
+        orig_wake = core_b.wake_relay_http
+
+        def _spy_wake(timeout=15):
+            res = orig_wake(timeout=timeout)
+            calls.append(res)
+            return res
+
+        core_b.wake_relay_http = _spy_wake
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and len(calls) < 2:
+            time.sleep(0.05)
+
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(all(c[0] is True and c[1] == 200 for c in calls))
+
+        # Already-connected wake_relay should report connected immediately
+        cli_b.send({"type": "wake_relay"})
+        already = cli_b.wait_for(lambda p: p.get("type") == "wake_status" and p.get("state") == "connected", timeout=4)
+        self.assertIsNotNone(already)
+
+    def test_reload_config_updates_notifications_and_relay_url(self):
+        dead_port = _free_port()
+        td = tempfile.TemporaryDirectory()
+        self.tmp_dirs.append(td)
+        cfg_path = os.path.join(td.name, "config.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump({"username": "Alice", "color": "GREEN", "notifications": True, "relay_url": f"ws://127.0.0.1:{dead_port}"}, f)
+
+        old_env_relay = os.environ.pop("YAKISHI_RELAY", None)
+        try:
+            port = _free_port()
+            instance = core.YakishiCore(app_dir=td.name, relay_url=None, ipc_port=port)
+            self.cores.append(instance)
+            t = threading.Thread(target=instance.start, daemon=True)
+            t.start()
+            cli = MockIPCClient(port, instance.token_path)
+            self.clients.append(cli)
+            cli.connect()
+
+            self.assertTrue(instance.notifications_enabled)
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump({"username": "Alice", "color": "GREEN", "notifications": False, "relay_url": self.relay_url}, f)
+            cli.send({"type": "reload_config"})
+
+            connected_status = cli.wait_for(lambda p: p.get("type") == "status" and p.get("connected") is True, timeout=6)
+            self.assertIsNotNone(connected_status)
+            self.assertFalse(instance.notifications_enabled)
+            self.assertEqual(instance.relay_url, self.relay_url)
+        finally:
+            if old_env_relay is not None:
+                os.environ["YAKISHI_RELAY"] = old_env_relay
 
 
 if __name__ == "__main__":
