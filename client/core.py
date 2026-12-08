@@ -15,19 +15,18 @@ import re
 import secrets
 import socket
 import sqlite3
+import struct
+import subprocess
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from xml.sax.saxutils import escape as xml_escape
+import zlib
 
 from cryptography.fernet import Fernet, InvalidToken
 from websockets.sync.client import connect
-
-try:
-    from winotify import Notification
-except Exception:                         # bildirimler isteğe bağlı
-    Notification = None
 
 
 def _default_app_dir():
@@ -70,11 +69,120 @@ def clean(value, limit=MAX_TEXT):
     return _UNSAFE.sub('', value).strip()[:limit]
 
 
+TOAST_APP_ID = 'Yakishi.TerminalChat'
+PS_FALLBACK_APP_ID = r'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+
+
 def relay_http_url(ws_url):
     parsed = urllib.parse.urlsplit(ws_url)
     scheme = 'https' if parsed.scheme == 'wss' else 'http'
     path = parsed.path or '/'
     return urllib.parse.urlunsplit((scheme, parsed.netloc, path, parsed.query, ''))
+
+
+def _png_chunk(tag, data):
+    chunk = tag + data
+    return struct.pack('>I', len(data)) + chunk + struct.pack('>I', zlib.crc32(chunk) & 0xFFFFFFFF)
+
+
+def _ensure_app_icon(icon_path):
+    """Creates a crisp 96x96 PNG terminal badge icon if missing, using stdlib only."""
+    if os.path.exists(icon_path):
+        return icon_path
+    size = 96
+    radius = 18
+    border = 4
+
+    def _in_rounded_rect(px, py, box_size, r):
+        if px < 0 or py < 0 or px >= box_size or py >= box_size:
+            return False
+        if px < r and py < r:
+            return (px - r) ** 2 + (py - r) ** 2 <= r * r
+        if px >= box_size - r and py < r:
+            return (px - (box_size - 1 - r)) ** 2 + (py - r) ** 2 <= r * r
+        if px < r and py >= box_size - r:
+            return (px - r) ** 2 + (py - (box_size - 1 - r)) ** 2 <= r * r
+        if px >= box_size - r and py >= box_size - r:
+            return (px - (box_size - 1 - r)) ** 2 + (py - (box_size - 1 - r)) ** 2 <= r * r
+        return True
+
+    def _in_prompt_glyph(px, py):
+        # ">" chevron on left
+        if 24 <= px <= 46 and 28 <= py <= 64:
+            dy = abs(py - 46)
+            target_x = 44 - dy
+            if abs(px - target_x) <= 3:
+                return (52, 211, 153, 255)
+        # "_" cursor bar on right
+        if 50 <= px <= 72 and 58 <= py <= 64:
+            return (236, 253, 245, 255)
+        return None
+
+    inner_size = size - 2 * border
+    inner_radius = max(1, radius - border)
+    rows = []
+    for y in range(size):
+        row = bytearray([0])  # filter type 0
+        for x in range(size):
+            if not _in_rounded_rect(x, y, size, radius):
+                row.extend((0, 0, 0, 0))
+            elif not _in_rounded_rect(x - border, y - border, inner_size, inner_radius):
+                row.extend((16, 185, 129, 255))
+            else:
+                glyph = _in_prompt_glyph(x, y)
+                row.extend(glyph if glyph else (15, 23, 42, 255))
+        rows.append(bytes(row))
+
+    raw_data = b"".join(rows)
+    ihdr = struct.pack('>IIBBBBB', size, size, 8, 6, 0, 0, 0)
+    png_bytes = (
+        b'\x89PNG\r\n\x1a\n'
+        + _png_chunk(b'IHDR', ihdr)
+        + _png_chunk(b'IDAT', zlib.compress(raw_data, level=6))
+        + _png_chunk(b'IEND', b'')
+    )
+    os.makedirs(os.path.dirname(icon_path), exist_ok=True)
+    tmp_path = icon_path + '.tmp'
+    with open(tmp_path, 'wb') as f:
+        f.write(png_bytes)
+    os.replace(tmp_path, icon_path)
+    return icon_path
+
+
+def _build_toast_xml(title, body, footer, icon_path=None, sound_enabled=True, protocol_enabled=True):
+    safe_title = xml_escape(title or "Yakishi Chat")
+    safe_body = xml_escape(body or "")
+    safe_footer = xml_escape(footer or "")
+
+    image_xml = ""
+    if icon_path and os.path.exists(icon_path):
+        uri = "file:///" + icon_path.replace("\\", "/").lstrip("/")
+        image_xml = f'<image placement="appLogoOverride" hint-crop="circle" src="{xml_escape(uri)}"/>'
+
+    launch_attr = ' launch="yakishi://open" activationType="protocol"' if protocol_enabled else ""
+    actions_xml = (
+        '<actions><action content="Sohbeti Aç" activationType="protocol" arguments="yakishi://open"/></actions>'
+        if protocol_enabled
+        else ""
+    )
+    audio_xml = (
+        '<audio src="ms-winsoundevent:Notification.IM"/>'
+        if sound_enabled
+        else '<audio silent="true"/>'
+    )
+
+    return (
+        f'<toast{launch_attr} duration="short">'
+        f'<visual><binding template="ToastGeneric">'
+        f'<text>{safe_title}</text>'
+        f'<text>{safe_body}</text>'
+        f'<text placement="attribution">{safe_footer}</text>'
+        f'{image_xml}'
+        f'</binding></visual>'
+        f'{actions_xml}'
+        f'{audio_xml}'
+        f'</toast>'
+    )
 
 
 def derive_session(password):
@@ -123,18 +231,23 @@ def _dpapi_unprotect(data):
 
 
 class YakishiCore:
-    def __init__(self, app_dir=None, relay_url=None, ipc_port=None, keepalive_interval=None):
+    def __init__(self, app_dir=None, relay_url=None, ipc_port=None, keepalive_interval=None, register_os_integration=None):
         self.app_dir = app_dir or _default_app_dir()
         self.config_path = os.path.join(self.app_dir, 'config.json')
         self.contacts_path = os.path.join(self.app_dir, 'contacts.dat')
         self.db_path = os.path.join(self.app_dir, 'history.db')
         self.token_path = os.path.join(self.app_dir, 'ipc.token')
         self.log_path = os.path.join(self.app_dir, 'core.log')
+        self.icon_path = os.path.join(self.app_dir, 'icon.png')
 
         self._explicit_relay_url = relay_url
         self._env_relay_url = os.environ.get('YAKISHI_RELAY')
         self.ipc_port = int(ipc_port if ipc_port is not None else os.environ.get('YAKISHI_IPC_PORT', IPC_PORT))
         self.keepalive_interval = float(keepalive_interval if keepalive_interval is not None else KEEPALIVE_INTERVAL)
+        if register_os_integration is None:
+            self.register_os_integration = (app_dir is None and os.name == 'nt' and not os.environ.get('YAKISHI_APP_DIR'))
+        else:
+            self.register_os_integration = bool(register_os_integration)
 
         os.makedirs(self.app_dir, exist_ok=True)
         self.logger, self._log_handler = self._setup_logger()
@@ -151,6 +264,8 @@ class YakishiCore:
 
         cfg = self.load_config_dict()
         self.notifications_enabled = cfg['notifications']
+        self.notification_preview = cfg['notification_preview']
+        self.notification_sound = cfg['notification_sound']
         self.relay_url = self._resolve_relay_url(cfg.get('relay_url'))
 
         self.cli_conn = None
@@ -166,7 +281,11 @@ class YakishiCore:
         self.ipc_token = secrets.token_hex(32)
         self._has_unique_idx = False
         self._last_skew_warn = 0.0
+        self._toast_app_id = PS_FALLBACK_APP_ID
+        self._protocol_registered = False
         self.init_db()
+        if self.register_os_integration:
+            self._ensure_toast_registration()
 
     def _setup_logger(self):
         logger = logging.getLogger(f"yakishi.core.{id(self)}")
@@ -209,6 +328,12 @@ class YakishiCore:
         notifications = cfg.get('notifications')
         if not isinstance(notifications, bool):
             notifications = True
+        notification_preview = cfg.get('notification_preview')
+        if not isinstance(notification_preview, bool):
+            notification_preview = True
+        notification_sound = cfg.get('notification_sound')
+        if not isinstance(notification_sound, bool):
+            notification_sound = True
         relay_cfg = cfg.get('relay_url')
         if not (isinstance(relay_cfg, str) and relay_cfg.startswith(('ws://', 'wss://'))):
             relay_cfg = None
@@ -216,6 +341,8 @@ class YakishiCore:
             'username': name,
             'color': color,
             'notifications': notifications,
+            'notification_preview': notification_preview,
+            'notification_sound': notification_sound,
             'relay_url': relay_cfg,
         }
 
@@ -365,15 +492,116 @@ class YakishiCore:
         }, err
 
     # ---------------------------------------------------------------- notify
-    def show_notification(self, title, message):
-        if not Notification or not self.notifications_enabled:
+    def _ensure_toast_registration(self):
+        if os.name != 'nt':
             return
+        try:
+            _ensure_app_icon(self.icon_path)
+        except Exception as exc:
+            self.logger.debug("Bildirim ikonu oluşturulamadı: %s", exc)
+
+        try:
+            import winreg
+            with winreg.CreateKeyEx(
+                winreg.HKEY_CURRENT_USER,
+                rf'Software\Classes\AppUserModelId\{TOAST_APP_ID}',
+                0,
+                winreg.KEY_SET_VALUE,
+            ) as key:
+                winreg.SetValueEx(key, 'DisplayName', 0, winreg.REG_SZ, 'Yakishi Terminal Chat')
+                if os.path.exists(self.icon_path):
+                    winreg.SetValueEx(key, 'IconUri', 0, winreg.REG_SZ, self.icon_path)
+                winreg.SetValueEx(key, 'IconBackgroundColor', 0, winreg.REG_SZ, 'FF0F172A')
+            self._toast_app_id = TOAST_APP_ID
+
+            bat_path = os.path.join(self.app_dir, 'TerminalChat.bat')
+            if os.path.exists(bat_path):
+                launch_cmd = f'cmd.exe /c start "" "{bat_path}"'
+            else:
+                cli_path = os.path.join(self.app_dir, 'cli.py')
+                py_exe = os.path.join(os.path.dirname(os.sys.executable), 'python.exe')
+                if not os.path.exists(py_exe):
+                    py_exe = os.sys.executable
+                launch_cmd = f'cmd.exe /c start "" "{py_exe}" "{cli_path}"'
+
+            with winreg.CreateKeyEx(
+                winreg.HKEY_CURRENT_USER,
+                r'Software\Classes\yakishi',
+                0,
+                winreg.KEY_SET_VALUE,
+            ) as key:
+                winreg.SetValueEx(key, '', 0, winreg.REG_SZ, 'URL:Yakishi Terminal Chat')
+                winreg.SetValueEx(key, 'URL Protocol', 0, winreg.REG_SZ, '')
+            with winreg.CreateKeyEx(
+                winreg.HKEY_CURRENT_USER,
+                r'Software\Classes\yakishi\shell\open\command',
+                0,
+                winreg.KEY_SET_VALUE,
+            ) as key:
+                winreg.SetValueEx(key, '', 0, winreg.REG_SZ, launch_cmd)
+            self._protocol_registered = True
+        except Exception as exc:
+            self.logger.debug("Bildirim AppUserModelId kaydı yapılamadı: %s", exc)
+            self._toast_app_id = PS_FALLBACK_APP_ID
+            self._protocol_registered = False
+
+    def _send_toast_sync(self, sender, content, room_label=None):
         with self.notify_lock:
             try:
-                toast = Notification(app_id="Yakishi Terminal Chat", title=title, msg=message, duration="short")
-                toast.show()
+                if not os.path.exists(self.icon_path):
+                    _ensure_app_icon(self.icon_path)
+                title = (
+                    f"{room_label} • {sender}"
+                    if room_label and room_label.strip().lower() != sender.strip().lower()
+                    else sender
+                )
+                body = content[:160] if self.notification_preview else "Yeni şifrelenmiş mesaj geldi."
+                footer = f"Şifreli sohbet • {time.strftime('%H:%M')}"
+                toast_xml = _build_toast_xml(
+                    title=title,
+                    body=body,
+                    footer=footer,
+                    icon_path=self.icon_path,
+                    sound_enabled=self.notification_sound,
+                    protocol_enabled=self._protocol_registered,
+                )
+                xml_b64 = base64.b64encode(toast_xml.encode('utf-8')).decode('ascii')
+                app_id = self._toast_app_id.replace("'", "''")
+                ps_script = (
+                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
+                    "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null\n"
+                    f"$xml = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{xml_b64}'))\n"
+                    "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
+                    "$doc.LoadXml($xml)\n"
+                    "$toast = [Windows.UI.Notifications.ToastNotification]::new($doc)\n"
+                    "$toast.Group = 'YakishiChat'\n"
+                    f"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{app_id}').Show($toast)\n"
+                )
+                encoded_cmd = base64.b64encode(ps_script.encode('utf-16le')).decode('ascii')
+                creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                subprocess.run(
+                    ['powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded_cmd],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    creationflags=creationflags,
+                )
             except Exception as exc:
                 self.logger.debug("Masaüstü bildirimi gösterilemedi: %s", exc)
+
+    def show_notification(self, sender, content, room_label=None, force=False):
+        if os.name != 'nt':
+            return
+        if not force and (not self.notifications_enabled or not self.register_os_integration):
+            return
+        if force and not self.register_os_integration:
+            return
+        threading.Thread(
+            target=self._send_toast_sync,
+            args=(sender, content, room_label),
+            daemon=True,
+        ).start()
 
     # ---------------------------------------------------------------- chat window (IPC)
     def send_to_cli(self, data):
@@ -536,6 +764,8 @@ class YakishiCore:
                     elif kind == "reload_config":
                         cfg = self.load_config_dict()
                         self.notifications_enabled = cfg['notifications']
+                        self.notification_preview = cfg['notification_preview']
+                        self.notification_sound = cfg['notification_sound']
                         new_url = self._resolve_relay_url(cfg.get('relay_url'))
                         url_changed = False
                         with self.state_lock:
@@ -554,6 +784,15 @@ class YakishiCore:
                                         pass
                             self.reconnect_event.set()
                         self.send_to_cli(self._status_snapshot())
+
+                    elif kind == "test_notification":
+                        self.show_notification(
+                            "Yakishi",
+                            "Masaüstü bildirimleri bu şekilde görünecek.",
+                            room_label="Örnek Sohbet",
+                            force=True,
+                        )
+                        self.send_to_cli({"type": "system", "content": "Örnek masaüstü bildirimi gönderildi."})
 
                     elif kind == "wake_relay":
                         threading.Thread(target=self._handle_wake_relay, daemon=True).start()
@@ -816,8 +1055,7 @@ class YakishiCore:
         if viewing_room and self.send_to_cli({"type": "chat", **body}):
             return
 
-        title = f"Yakishi Chat — {matched_label}" if matched_label else "Yakishi Chat"
-        self.show_notification(title, f"{body['sender']}: {body['content'][:100]}")
+        self.show_notification(body['sender'], body['content'], room_label=matched_label)
 
     def handle_remote(self):
         delay = 2
@@ -924,4 +1162,15 @@ class YakishiCore:
 
 
 if __name__ == "__main__":
-    YakishiCore().start()
+    try:
+        YakishiCore().start()
+    except Exception:
+        os.makedirs(APP_DIR, exist_ok=True)
+        import traceback
+        try:
+            with open(LOG_PATH, 'a', encoding='utf-8') as f:
+                f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] [FATAL] Core başlatılamadı:\n")
+                traceback.print_exc(file=f)
+        except Exception:
+            pass
+        raise

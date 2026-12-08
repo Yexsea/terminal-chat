@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as ET
 
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect as ws_connect
@@ -399,17 +400,67 @@ class TestTerminalChatE2E(unittest.TestCase):
             cli.connect()
 
             self.assertTrue(instance.notifications_enabled)
+            self.assertTrue(instance.notification_preview)
+            self.assertTrue(instance.notification_sound)
             with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump({"username": "Alice", "color": "GREEN", "notifications": False, "relay_url": self.relay_url}, f)
+                json.dump({
+                    "username": "Alice",
+                    "color": "GREEN",
+                    "notifications": False,
+                    "notification_preview": False,
+                    "notification_sound": False,
+                    "relay_url": self.relay_url,
+                }, f)
             cli.send({"type": "reload_config"})
 
             connected_status = cli.wait_for(lambda p: p.get("type") == "status" and p.get("connected") is True, timeout=6)
             self.assertIsNotNone(connected_status)
             self.assertFalse(instance.notifications_enabled)
+            self.assertFalse(instance.notification_preview)
+            self.assertFalse(instance.notification_sound)
             self.assertEqual(instance.relay_url, self.relay_url)
         finally:
             if old_env_relay is not None:
                 os.environ["YAKISHI_RELAY"] = old_env_relay
+
+    def test_toast_icon_and_xml_generation(self):
+        td = tempfile.TemporaryDirectory()
+        self.tmp_dirs.append(td)
+        icon_path = os.path.join(td.name, "icon.png")
+        core._ensure_app_icon(icon_path)
+        self.assertTrue(os.path.exists(icon_path))
+        with open(icon_path, "rb") as f:
+            png = f.read()
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(png), 200)
+
+        xml_rich = core._build_toast_xml(
+            title='Oda & <"Arkadaş">',
+            body="Merhaba çğıİöşü <script>&test",
+            footer="Şifreli sohbet • 14:15",
+            icon_path=icon_path,
+            sound_enabled=True,
+            protocol_enabled=True,
+        )
+        root = ET.fromstring(xml_rich)
+        self.assertEqual(root.attrib.get("activationType"), "protocol")
+        self.assertIn("ToastGeneric", xml_rich)
+        self.assertIn("appLogoOverride", xml_rich)
+        self.assertIn("Sohbeti Aç", xml_rich)
+        self.assertIn("ms-winsoundevent:Notification.IM", xml_rich)
+
+        xml_silent = core._build_toast_xml(
+            title="Emre",
+            body="Yeni şifreli mesaj geldi.",
+            footer="Şifreli sohbet • 14:16",
+            icon_path=None,
+            sound_enabled=False,
+            protocol_enabled=False,
+        )
+        root_silent = ET.fromstring(xml_silent)
+        self.assertIsNone(root_silent.attrib.get("activationType"))
+        self.assertIn('silent="true"', xml_silent)
+        self.assertNotIn("Sohbeti Aç", xml_silent)
 
 
 if __name__ == "__main__":

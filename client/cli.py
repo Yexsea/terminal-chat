@@ -69,6 +69,67 @@ def format_ts(ts):
     return "--:--"
 
 
+def _port_is_open(ipc_port):
+    try:
+        with socket.create_connection((IPC_HOST, ipc_port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _kill_stale_core_on_port(ipc_port):
+    if os.name != 'nt':
+        return False
+    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    try:
+        out = subprocess.check_output(
+            ['netstat', '-ano', '-p', 'tcp'],
+            text=True,
+            errors='ignore',
+            creationflags=creationflags,
+        )
+    except Exception:
+        return False
+
+    targets = {f"127.0.0.1:{ipc_port}", f"0.0.0.0:{ipc_port}"}
+    pids = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == 'TCP' and parts[1] in targets and parts[3].upper() == 'LISTENING':
+            if parts[4].isdigit():
+                pid = int(parts[4])
+                if pid != os.getpid():
+                    pids.add(pid)
+
+    killed = False
+    for pid in pids:
+        try:
+            tl = subprocess.check_output(
+                ['tasklist', '/FI', f'PID eq {pid}', '/FO', 'CSV', '/NH'],
+                text=True,
+                errors='ignore',
+                creationflags=creationflags,
+            )
+            first = tl.strip().splitlines()[0] if tl.strip() else ''
+            image_name = first.split(',')[0].strip('"').lower()
+            if image_name.startswith('python'):
+                subprocess.run(
+                    ['taskkill', '/PID', str(pid), '/F'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+                killed = True
+        except Exception:
+            pass
+
+    if killed:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and _port_is_open(ipc_port):
+            time.sleep(0.05)
+    return killed
+
+
 # ---------------------------------------------------------------- Windows DPAPI
 # Rehberdeki ortak şifreler, Windows'un kullanıcı hesabına bağlı şifrelemesiyle saklanır.
 # Başka bir kullanıcı ya da bilgisayar dosyayı açamaz.
@@ -111,7 +172,7 @@ def load_contacts():
             if isinstance(data, dict):
                 return data, False
         except Exception:
-            print(Fore.RED + "[-] Rehber açılamadı (başka bir kullanıcıya ait veya bozulmuş olabilir).")
+            print(Fore.RED + "Rehber açılamadı (başka bir kullanıcıya ait veya bozulmuş olabilir).")
             return {}, True
     # Eski sürümden kalan düz metin rehberi şifreli hale getir
     if os.path.exists(OLD_CONTACTS_PATH):
@@ -156,6 +217,10 @@ class YakishiCLI:
             self.config["color"] = "GREEN"
         if not isinstance(self.config.get("notifications"), bool):
             self.config["notifications"] = True
+        if not isinstance(self.config.get("notification_preview"), bool):
+            self.config["notification_preview"] = True
+        if not isinstance(self.config.get("notification_sound"), bool):
+            self.config["notification_sound"] = True
         self.contacts, self.contacts_locked = load_contacts()
 
     def load_json(self, path):
@@ -226,17 +291,20 @@ class YakishiCLI:
                 if isinstance(pkt, dict) and pkt.get("type") == "hello_ok":
                     return pkt
 
-    def connect_core(self, timeout=15.0):
+    def connect_core(self, timeout=18.0):
         dots = ["   ", ".  ", ".. ", "..."]
         i = 0
         started_core = False
+        handshake_failures = 0
         deadline = time.monotonic() + timeout
 
         while time.monotonic() < deadline:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(2.0)
+            port_connected = False
             try:
                 sock.connect((IPC_HOST, IPC_PORT))
+                port_connected = True
                 with open(TOKEN_PATH, 'r', encoding='utf-8') as f:
                     token = f.read().strip()
                 sock.sendall((json.dumps({"type": "hello", "token": token}) + "\n").encode('utf-8'))
@@ -259,17 +327,29 @@ class YakishiCLI:
                     sock.close()
                 except OSError:
                     pass
-                if not started_core:
-                    self.start_core_service()
-                    started_core = True
+                if port_connected:
+                    handshake_failures += 1
+                    if handshake_failures >= 2:
+                        sys.stdout.write("\r" + Fore.YELLOW + "Eski arka plan servisi yenileniyor...      ")
+                        sys.stdout.flush()
+                        _kill_stale_core_on_port(IPC_PORT)
+                        time.sleep(0.3)
+                        self.start_core_service()
+                        started_core = True
+                        handshake_failures = 0
+                else:
+                    handshake_failures = 0
+                    if not started_core:
+                        self.start_core_service()
+                        started_core = True
                 sys.stdout.write(Fore.GREEN + f"\rCore servis aranıyor{dots[i % 4]}")
                 sys.stdout.flush()
                 i += 1
                 time.sleep(0.2)
 
-        sys.stdout.write("\r" + " " * 36 + "\r")
-        print(Fore.RED + "[-] Arka plan servisi (core.py) başlatılamadı veya yanıt vermedi.")
-        print(Fore.YELLOW + f"    Log dosyası: {LOG_PATH}")
+        sys.stdout.write("\r" + " " * 42 + "\r")
+        print(Fore.RED + "Arka plan servisi (core.py) başlatılamadı veya yanıt vermedi.")
+        print(Fore.YELLOW + f"Log dosyası: {LOG_PATH}")
         return False
 
     def _render_status_line(self):
@@ -277,17 +357,15 @@ class YakishiCLI:
             connected = self.relay_connected
             peers = self.peers
             err = self.relay_error
-            ver = self.relay_version
         if not connected:
             detail = f" ({err})" if err else ""
-            print(Fore.YELLOW + f"[DURUM] Röle sunucusuna bağlanılıyor...{detail}")
+            print(Fore.YELLOW + f"Sunucuya bağlanılıyor...{detail}")
         elif peers is None:
-            v_str = f" v{ver}" if ver else ""
-            print(Fore.GREEN + f"[DURUM] Röle sunucusuna bağlı{v_str}.")
+            print(Fore.GREEN + "Sunucuya bağlanıldı.")
         elif peers > 0:
-            print(Fore.GREEN + f"[DURUM] Oda aktif — karşı tarafta {peers} kişi çevrimiçi.")
+            print(Fore.GREEN + "Sunucuya bağlanıldı — karşı taraf çevrimiçi.")
         else:
-            print(Fore.YELLOW + "[DURUM] Oda aktif — karşı tarafın bağlanması bekleniyor...")
+            print(Fore.YELLOW + "Sunucuya bağlanıldı — karşı taraf bekleniyor.")
 
     def _print_message(self, p, prefix=""):
         sender = clean(p.get("sender"), 20)
@@ -327,7 +405,7 @@ class YakishiCLI:
                                 self._print_message(p)
                             else:
                                 err = clean(p.get("error") or "Gönderilemedi.", 120)
-                                print(Fore.RED + f"[!] {err}")
+                                print(Fore.RED + err)
                     elif kind == "wake_status":
                         msg = clean(p.get("message") or "", 120)
                         if msg:
@@ -344,7 +422,7 @@ class YakishiCLI:
                             self.relay_url = p.get("relay_url") or self.relay_url
                         if self.in_chat:
                             if p.get("just_connected") and not was_connected:
-                                print(Fore.GREEN + "[✓] Sunucuya bağlanıldı!")
+                                print(Fore.GREEN + "Sunucuya bağlanıldı.")
                             self._render_status_line()
                     elif kind == "system":
                         msg = clean(p.get("content"))
@@ -360,11 +438,9 @@ class YakishiCLI:
     def _relay_badge(self):
         with self.state_lock:
             connected = self.relay_connected
-            ver = self.relay_version
         if connected:
-            v = f" (v{ver})" if ver else ""
-            return Fore.GREEN + f"● Sunucu Bağlı{v}"
-        return Fore.YELLOW + "○ Sunucuya Bağlanıyor..."
+            return Fore.GREEN + "Sunucuya bağlanıldı"
+        return Fore.YELLOW + "Sunucuya bağlanılıyor..."
 
     def ensure_relay_awake(self, max_wait=55.0):
         os.system('cls' if os.name == 'nt' else 'clear')
@@ -373,13 +449,13 @@ class YakishiCLI:
         with self.state_lock:
             already = self.relay_connected
         if already:
-            print(Fore.GREEN + "[✓] Sunucu açık ve bağlantı hazır!")
-            time.sleep(0.7)
+            print(Fore.GREEN + "Sunucuya bağlanıldı.")
+            time.sleep(0.6)
             return
 
-        print(Fore.YELLOW + "[...] Sunucu kapalı veya uykuda görünüyor, açılmaya çalışılıyor...")
+        print(Fore.YELLOW + "Sunucu açılıyor...")
         with self.state_lock:
-            self.wake_message = "Sunucu uyandırılıyor..."
+            self.wake_message = "Sunucuya bağlanılıyor..."
         self.send({"type": "wake_relay"})
 
         start = time.monotonic()
@@ -392,11 +468,11 @@ class YakishiCLI:
                 if connected:
                     sys.stdout.write("\r" + " " * max(last_len, 72) + "\r")
                     sys.stdout.flush()
-                    print(Fore.GREEN + "[✓] Sunucu açıldı ve bağlantı kuruldu!")
-                    time.sleep(0.9)
+                    print(Fore.GREEN + "Sunucuya bağlanıldı.")
+                    time.sleep(0.8)
                     return
                 elapsed = int(time.monotonic() - start)
-                line = f"[...] {msg} ({elapsed}sn)  [Atla: Ctrl+C]"
+                line = f"{msg} ({elapsed} sn)  [Atla: Ctrl+C]"
                 pad = " " * max(0, last_len - len(line))
                 sys.stdout.write("\r" + Fore.YELLOW + line + pad)
                 sys.stdout.flush()
@@ -404,13 +480,13 @@ class YakishiCLI:
                 time.sleep(0.25)
         except KeyboardInterrupt:
             sys.stdout.write("\r" + " " * max(last_len, 72) + "\r")
-            print(Fore.YELLOW + "[!] Menüye geçiliyor; arka planda bağlanma denemeleri sürecek.")
-            time.sleep(0.9)
+            print(Fore.YELLOW + "Menüye geçiliyor; arka planda bağlantı denemeleri sürecek.")
+            time.sleep(0.8)
             return
 
         sys.stdout.write("\r" + " " * max(last_len, 72) + "\r")
-        print(Fore.YELLOW + "[!] Sunucu henüz yanıt vermedi; arka planda bağlanmaya devam edilecek.")
-        time.sleep(1.3)
+        print(Fore.YELLOW + "Sunucu henüz yanıt vermedi; arka planda bağlanmaya devam edilecek.")
+        time.sleep(1.2)
 
     def main_menu(self):
         os.system('cls' if os.name == 'nt' else 'clear')
@@ -420,12 +496,11 @@ class YakishiCLI:
         print("-" * 44)
         print("1. Rehber (Sohbet Başlat)")
         print("2. Yeni Kişi / Oda Ekle")
-        print("3. Kişi Sil")
-        print("4. Ayarlar")
-        print("5. Çıkış")
+        print("3. Ayarlar")
+        print("4. Çıkış")
 
         choice = safe_input("\nSeçim: ")
-        if choice is None or choice.strip() == "5":
+        if choice is None or choice.strip() == "4":
             self.shutdown_cli()
         choice = choice.strip()
         if choice == "1":
@@ -433,8 +508,6 @@ class YakishiCLI:
         elif choice == "2":
             self.add_contact()
         elif choice == "3":
-            self.delete_contact_menu()
-        elif choice == "4":
             self.settings_menu()
 
     def delete_contact_menu(self):
@@ -446,7 +519,7 @@ class YakishiCLI:
             return
         if not self.contacts:
             print(Fore.YELLOW + "Silinecek kayıtlı kişi yok.")
-            time.sleep(1.5)
+            time.sleep(1.2)
             return
 
         names = list(self.contacts.keys())
@@ -465,34 +538,45 @@ class YakishiCLI:
             del self.contacts[target]
             save_contacts(self.contacts)
             self.send({"type": "reload_contacts"})
-            print(Fore.GREEN + f"[✓] '{target}' silindi.")
+            print(Fore.GREEN + f"'{target}' silindi.")
             time.sleep(1)
 
-    def diagnostics_view(self):
-        self.send({"type": "status"})
-        time.sleep(0.15)
+    def change_contact_password_menu(self):
         os.system('cls' if os.name == 'nt' else 'clear')
-        print(Fore.GREEN + "--- BAĞLANTI DURUMU ---")
-        with self.state_lock:
-            url = self.relay_url or "?"
-            connected = self.relay_connected
-            ver = self.relay_version or "alınamadı"
-            err = self.relay_error or "yok"
-        print(f"Röle Adresi : {url}")
-        print(f"Durum       : {Fore.GREEN + 'Bağlı' if connected else Fore.YELLOW + 'Bağlı Değil'}")
-        print(f"Sunucu Sürüm: {ver}")
-        print(f"Son Hata    : {err}")
-        print(f"Kayıtlı Kişi: {len(self.contacts)}")
-        print(f"Log Dosyası : {LOG_PATH}")
-        ans = safe_input("\nSunucuyu şimdi uyandır/yeniden dene için 'u', geri dönmek için Enter: ")
-        if ans and ans.strip().lower() == "u":
-            self.ensure_relay_awake(max_wait=25.0)
+        print(Fore.GREEN + "--- KİŞİ ŞİFRESİ DEĞİŞTİR ---")
+        if self.contacts_locked:
+            print(Fore.RED + "Rehber dosyası kilitli.")
+            safe_input("\nGeri dönmek için Enter...")
+            return
+        if not self.contacts:
+            print(Fore.YELLOW + "Kayıtlı kişi yok.")
+            time.sleep(1.2)
+            return
+
+        names = list(self.contacts.keys())
+        for idx, name in enumerate(names, 1):
+            print(f"{idx}. {name}")
+
+        choice = safe_input("\nŞifresini değiştirmek istediğin kişi numarası (Enter=İptal): ")
+        if not choice or not choice.strip().isdigit():
+            return
+        idx = int(choice.strip())
+        if not (1 <= idx <= len(names)):
+            return
+        target = names[idx - 1]
+        pw = self._prompt_password()
+        if pw:
+            self.contacts[target] = pw
+            save_contacts(self.contacts)
+            self.send({"type": "reload_contacts"})
+            print(Fore.GREEN + f"'{target}' için ortak şifre güncellendi.")
+            time.sleep(1)
 
     def _ensure_contacts_unlocked(self):
         if not self.contacts_locked:
             return True
-        print(Fore.RED + "\n[!] Mevcut contacts.dat dosyası açılamadığı için rehber kilitlendi.")
-        print(Fore.YELLOW + "    Veri kaybını önlemek için üzerine yazılmıyor.")
+        print(Fore.RED + "\nMevcut contacts.dat dosyası açılamadığı için rehber kilitlendi.")
+        print(Fore.YELLOW + "Veri kaybını önlemek için üzerine yazılmıyor.")
         ans = safe_input("Mevcut dosyayı yedekleyip (.bak) sıfır rehber açmak ister misin? (evet/hayır): ")
         if ans and ans.strip().lower() in ("evet", "e"):
             try:
@@ -605,31 +689,22 @@ class YakishiCLI:
         print(Fore.GREEN + "Kişi eklendi!")
         time.sleep(1)
 
-    def settings_menu(self):
+    def _profile_settings_submenu(self):
         while self.ipc_alive:
             os.system('cls' if os.name == 'nt' else 'clear')
             my_color = getattr(Fore, self.config["color"], Fore.GREEN)
-            notif_text = (Fore.GREEN + "Açık") if self.config.get("notifications", True) else (Fore.YELLOW + "Kapalı")
-            current_relay = self.config.get("relay_url") or f"{DEFAULT_RELAY_URL} (varsayılan)"
-            print(Fore.GREEN + Style.BRIGHT + "--- AYARLAR ---")
+            print(Fore.GREEN + Style.BRIGHT + "--- PROFİL AYARLARI ---")
             print(f"Kullanıcı Adı: {my_color}{self.config['username']}{Style.RESET_ALL}")
             print(f"Mesaj Rengi  : {my_color}{self.config['color']}{Style.RESET_ALL}")
-            print(f"Sunucu Adresi: {current_relay}")
-            print(f"Bildirimler  : {notif_text}{Style.RESET_ALL}")
-            print(f"Bağlantı     : {self._relay_badge()}{Style.RESET_ALL}")
             print("-" * 44)
             print("1. Kullanıcı Adı Değiştir")
             print("2. Mesaj Rengi Değiştir")
-            print("3. Sunucu Adresi Değiştir")
-            print("4. Masaüstü Bildirimleri (Aç / Kapat)")
-            print("5. Bağlantı Durumu ve Sunucuyu Uyandır")
-            print("6. Ana Menüye Dön")
+            print("3. Geri Dön")
 
             choice = safe_input("\nSeçim: ")
-            if choice is None or choice.strip() == "6":
+            if choice is None or choice.strip() == "3":
                 return
             choice = choice.strip()
-
             if choice == "1":
                 raw_name = safe_input(f"Yeni İsim (Mevcut: {self.config['username']}): ")
                 if raw_name is not None:
@@ -637,9 +712,8 @@ class YakishiCLI:
                     if new_name:
                         self.config["username"] = new_name
                         self.save_json(self.config, CONFIG_PATH)
-                        print(Fore.GREEN + "[✓] Kullanıcı adı güncellendi.")
+                        print(Fore.GREEN + "Kullanıcı adı güncellendi.")
                         time.sleep(1)
-
             elif choice == "2":
                 print("Renkler: " + ", ".join(COLORS))
                 raw_color = safe_input(f"Yeni Renk (Mevcut: {self.config['color']}): ")
@@ -648,12 +722,84 @@ class YakishiCLI:
                     if new_color in COLORS:
                         self.config["color"] = new_color
                         self.save_json(self.config, CONFIG_PATH)
-                        print(Fore.GREEN + "[✓] Renk güncellendi.")
+                        print(Fore.GREEN + "Mesaj rengi güncellendi.")
                     else:
                         print(Fore.RED + "Geçersiz renk adı.")
                     time.sleep(1)
 
+    def _notification_settings_submenu(self):
+        while self.ipc_alive:
+            os.system('cls' if os.name == 'nt' else 'clear')
+            enabled = self.config.get("notifications", True)
+            preview = self.config.get("notification_preview", True)
+            sound = self.config.get("notification_sound", True)
+            print(Fore.GREEN + Style.BRIGHT + "--- BİLDİRİM AYARLARI ---")
+            print(f"Masaüstü Bildirimleri: {(Fore.GREEN + 'Açık') if enabled else (Fore.YELLOW + 'Kapalı')}{Style.RESET_ALL}")
+            print(f"Mesaj Önizlemesi     : {(Fore.GREEN + 'Açık (içerik görünür)') if preview else (Fore.YELLOW + 'Gizli')}{Style.RESET_ALL}")
+            print(f"Bildirim Sesi        : {(Fore.GREEN + 'Açık') if sound else (Fore.YELLOW + 'Sessiz')}{Style.RESET_ALL}")
+            print("-" * 44)
+            print("1. Bildirimleri Aç / Kapat")
+            print("2. Mesaj Önizlemesini Aç / Gizle")
+            print("3. Bildirim Sesini Aç / Kapat")
+            print("4. Test Bildirimi Gönder")
+            print("5. Geri Dön")
+
+            choice = safe_input("\nSeçim: ")
+            if choice is None or choice.strip() == "5":
+                return
+            choice = choice.strip()
+            if choice == "1":
+                self.config["notifications"] = not enabled
+                self.save_json(self.config, CONFIG_PATH)
+                self.send({"type": "reload_config"})
+                print(Fore.GREEN + f"Masaüstü bildirimleri {'açıldı' if self.config['notifications'] else 'kapatıldı'}.")
+                time.sleep(0.9)
+            elif choice == "2":
+                self.config["notification_preview"] = not preview
+                self.save_json(self.config, CONFIG_PATH)
+                self.send({"type": "reload_config"})
+                print(Fore.GREEN + f"Mesaj önizlemesi {'açıldı' if self.config['notification_preview'] else 'gizlendi'}.")
+                time.sleep(0.9)
             elif choice == "3":
+                self.config["notification_sound"] = not sound
+                self.save_json(self.config, CONFIG_PATH)
+                self.send({"type": "reload_config"})
+                print(Fore.GREEN + f"Bildirim sesi {'açıldı' if self.config['notification_sound'] else 'sessize alındı'}.")
+                time.sleep(0.9)
+            elif choice == "4":
+                self.send({"type": "test_notification"})
+                print(Fore.GREEN + "Test bildirimi gönderildi.")
+                time.sleep(1.2)
+
+    def _server_settings_submenu(self):
+        while self.ipc_alive:
+            self.send({"type": "status"})
+            time.sleep(0.15)
+            os.system('cls' if os.name == 'nt' else 'clear')
+            with self.state_lock:
+                url = self.relay_url or self.config.get("relay_url") or DEFAULT_RELAY_URL
+                connected = self.relay_connected
+                ver = self.relay_version or "alınamadı"
+                err = self.relay_error or "yok"
+            print(Fore.GREEN + Style.BRIGHT + "--- SUNUCU VE BAĞLANTI ---")
+            print(f"Röle Adresi : {url}")
+            print(f"Durum       : {Fore.GREEN + 'Sunucuya bağlanıldı' if connected else Fore.YELLOW + 'Bağlı değil'}{Style.RESET_ALL}")
+            print(f"Sunucu Sürüm: {ver}")
+            print(f"Son Hata    : {err}")
+            print(f"Kayıtlı Kişi: {len(self.contacts)}")
+            print(f"Log Dosyası : {LOG_PATH}")
+            print("-" * 44)
+            print("1. Sunucuyu Uyandır / Yeniden Bağlan")
+            print("2. Sunucu Adresini Değiştir")
+            print("3. Geri Dön")
+
+            choice = safe_input("\nSeçim: ")
+            if choice is None or choice.strip() == "3":
+                return
+            choice = choice.strip()
+            if choice == "1":
+                self.ensure_relay_awake(max_wait=30.0)
+            elif choice == "2":
                 print(Style.DIM + "Örnek: wss://... veya ws://... (Varsayılana dönmek için 'varsayilan' yaz)")
                 raw_url = safe_input("Yeni Sunucu Adresi (Boş=İptal): ")
                 if raw_url is not None and raw_url.strip():
@@ -662,26 +808,49 @@ class YakishiCLI:
                         self.config.pop("relay_url", None)
                         self.save_json(self.config, CONFIG_PATH)
                         self.send({"type": "reload_config"})
-                        print(Fore.GREEN + "[✓] Varsayılan sunucu adresine dönüldü.")
+                        print(Fore.GREEN + "Varsayılan sunucu adresine dönüldü.")
                     elif val.startswith(("ws://", "wss://")):
                         self.config["relay_url"] = val
                         self.save_json(self.config, CONFIG_PATH)
                         self.send({"type": "reload_config"})
-                        print(Fore.GREEN + "[✓] Sunucu adresi güncellendi, yeniden bağlanılıyor...")
+                        print(Fore.GREEN + "Sunucu adresi güncellendi, yeniden bağlanılıyor...")
                     else:
                         print(Fore.RED + "Adres 'ws://' veya 'wss://' ile başlamalı.")
                     time.sleep(1.2)
 
-            elif choice == "4":
-                self.config["notifications"] = not self.config.get("notifications", True)
-                self.save_json(self.config, CONFIG_PATH)
-                self.send({"type": "reload_config"})
-                durum = "açıldı" if self.config["notifications"] else "kapatıldı"
-                print(Fore.GREEN + f"[✓] Masaüstü bildirimleri {durum}.")
-                time.sleep(1)
+    def settings_menu(self):
+        while self.ipc_alive:
+            os.system('cls' if os.name == 'nt' else 'clear')
+            my_color = getattr(Fore, self.config["color"], Fore.GREEN)
+            notif_text = (Fore.GREEN + "Açık") if self.config.get("notifications", True) else (Fore.YELLOW + "Kapalı")
+            current_relay = self.config.get("relay_url") or DEFAULT_RELAY_URL
+            print(Fore.GREEN + Style.BRIGHT + "--- AYARLAR ---")
+            print(f"Kullanıcı : {my_color}{self.config['username']} ({self.config['color']}){Style.RESET_ALL}")
+            print(f"Bildirim  : {notif_text}{Style.RESET_ALL}")
+            print(f"Sunucu    : {current_relay}")
+            print("-" * 44)
+            print("1. Profil Ayarları (İsim ve Renk)")
+            print("2. Kişi Sil")
+            print("3. Kişi Şifresi Değiştir")
+            print("4. Bildirim Ayarları")
+            print("5. Sunucu ve Bağlantı Ayarları")
+            print("6. Ana Menüye Dön")
 
+            choice = safe_input("\nSeçim: ")
+            if choice is None or choice.strip() == "6":
+                return
+            choice = choice.strip()
+
+            if choice == "1":
+                self._profile_settings_submenu()
+            elif choice == "2":
+                self.delete_contact_menu()
+            elif choice == "3":
+                self.change_contact_password_menu()
+            elif choice == "4":
+                self._notification_settings_submenu()
             elif choice == "5":
-                self.diagnostics_view()
+                self._server_settings_submenu()
 
     def enter_chat(self, name, password):
         os.system('cls' if os.name == 'nt' else 'clear')
@@ -691,7 +860,7 @@ class YakishiCLI:
             self.peers = None
         if not self.send({"type": "auth", "password": password, "label": name}):
             self.in_chat = False
-            print(Fore.RED + "[-] Core servis bağlantısı koptu.")
+            print(Fore.RED + "Core servis bağlantısı koptu.")
             time.sleep(1.5)
             return
 
@@ -724,7 +893,7 @@ class YakishiCLI:
                     sys.stdout.write("\033[F\033[K")
                     sys.stdout.flush()
                     if not self.send({"type": "chat", "content": cleaned}):
-                        print(Fore.RED + "[-] Core servis bağlantısı kesildi.")
+                        print(Fore.RED + "Core servis bağlantısı kesildi.")
                         break
         finally:
             self.in_chat = False
@@ -751,7 +920,7 @@ class YakishiCLI:
             except KeyboardInterrupt:
                 self.shutdown_cli()
 
-        print(Fore.YELLOW + "\n[!] Arka plan servisi ile bağlantı kapandı.")
+        print(Fore.YELLOW + "\nArka plan servisi ile bağlantı kapandı.")
 
 
 if __name__ == "__main__":

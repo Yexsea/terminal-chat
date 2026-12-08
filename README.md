@@ -17,7 +17,7 @@ Type `TerminalChat` in any terminal, pick a contact and start talking. Messages 
 - **Encrypted on your machine**: messages, sender names and colors are encrypted with a key derived from a password you share with your contact; the relay server only ever forwards ciphertext
 - **Hardened by design**: slow, salted key derivation, a locked local service, contacts protected by Windows DPAPI, replay protection and terminal-safe output (see *Security*)
 - **Always on**: a windowless background service starts with Windows, subscribes to all saved contact rooms, keeps receiving messages even when no chat window is open
-- **Desktop notifications** for new messages while the chat window is closed on that room (uses `winotify` when available; gracefully optional)
+- **Desktop notifications** for new messages while the chat window is closed on that room (native Windows 10/11 `ToastGeneric` notifications with app icon, sound toggle, privacy preview mode, and click-to-open action)
 - **Live presence & timestamps**: see whether your peer is currently online in the room and view local timestamps on messages
 - **History**: every conversation is saved locally in SQLite, still encrypted, and shown when you reopen the chat
 - **Works offline gracefully**: the service reconnects by itself with instant wake-up when you open a chat
@@ -74,9 +74,9 @@ TerminalChat
 
 - **Rehber**: choose a contact number to chat, `S<no>` to delete, `P<no>` to update password
 - **Yeni Kişi / Oda Ekle**: add a contact with a shared password of at least 12 characters (or leave empty to auto-generate one)
-- **Kişi Sil**: dedicated menu to remove saved contacts cleanly
-- **Ayarlar**: change display name, message color (`RED`, `GREEN`, `YELLOW`, `BLUE`, `CYAN`, `MAGENTA`, `WHITE`), relay server URL, desktop notifications, or wake/check relay status
-- **Automatic relay wake-up & keep-alive**: when `TerminalChat` starts, if the relay is sleeping/down it automatically wakes it and notifies you once connected, and keeps sending lightweight HTTP keep-alive pings while `TerminalChat` remains open
+- **Ayarlar**: centralized menu for **Profil Ayarları** (name & color), **Kişi Sil**, **Kişi Şifresi Değiştir**, **Bildirim Ayarları** (on/off, privacy preview toggle, sound, test notification), and **Sunucu ve Bağlantı Ayarları** (wake-up, custom relay URL, diagnostics)
+- **Çıkış**: close TerminalChat
+- **Automatic relay wake-up & keep-alive**: when `TerminalChat` starts, if the relay is sleeping/down it automatically wakes it and informs you once connected, and keeps sending lightweight HTTP keep-alive pings while `TerminalChat` remains open
 - **Inside chat**:
   - `/geri` or `-back`: return to the main menu
   - `/durum`: refresh relay & peer status

@@ -11,7 +11,6 @@ import winreg
 
 
 REQUIRED_PACKAGES = ["colorama>=0.4.6", "cryptography>=42", "websockets>=15"]
-OPTIONAL_PACKAGES = ["winotify"]
 
 APP_DIR = os.environ.get('YAKISHI_APP_DIR') or os.path.join(
     os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'),
@@ -23,19 +22,13 @@ IPC_PORT = int(os.environ.get('YAKISHI_IPC_PORT', 65432))
 
 
 def install_requirements():
-    print("[*] Sistem kütüphaneleri kontrol ediliyor...")
+    print("Sistem kütüphaneleri kontrol ediliyor...")
     for package in REQUIRED_PACKAGES:
         try:
             subprocess.check_call([sys.executable, "-m", "pip", "install", package, "--quiet"])
         except Exception:
-            print(f"[-] HATA: '{package}' kurulamadı. İnternet bağlantını ve Python pip kurulumunu kontrol et.")
+            print(f"HATA: '{package}' kurulamadı. İnternet bağlantını ve Python pip kurulumunu kontrol et.")
             sys.exit(1)
-
-    for package in OPTIONAL_PACKAGES:
-        try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", package, "--quiet"])
-        except Exception:
-            print(f"[!] Not: İsteğe bağlı '{package}' kurulamadı; masaüstü bildirimleri olmadan devam ediliyor.")
 
 
 def resolve_pythonw():
@@ -45,21 +38,85 @@ def resolve_pythonw():
     return sys.executable
 
 
+def _port_is_open(ipc_port):
+    try:
+        with socket.create_connection((IPC_HOST, ipc_port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _kill_stale_core_on_port(ipc_port):
+    if os.name != 'nt':
+        return False
+    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    try:
+        out = subprocess.check_output(
+            ['netstat', '-ano', '-p', 'tcp'],
+            text=True,
+            errors='ignore',
+            creationflags=creationflags,
+        )
+    except Exception:
+        return False
+
+    targets = {f"127.0.0.1:{ipc_port}", f"0.0.0.0:{ipc_port}"}
+    pids = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == 'TCP' and parts[1] in targets and parts[3].upper() == 'LISTENING':
+            if parts[4].isdigit():
+                pid = int(parts[4])
+                if pid != os.getpid():
+                    pids.add(pid)
+
+    killed = False
+    for pid in pids:
+        try:
+            tl = subprocess.check_output(
+                ['tasklist', '/FI', f'PID eq {pid}', '/FO', 'CSV', '/NH'],
+                text=True,
+                errors='ignore',
+                creationflags=creationflags,
+            )
+            first = tl.strip().splitlines()[0] if tl.strip() else ''
+            image_name = first.split(',')[0].strip('"').lower()
+            if image_name.startswith('python'):
+                subprocess.run(
+                    ['taskkill', '/PID', str(pid), '/F'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+                killed = True
+        except Exception:
+            pass
+
+    if killed:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and _port_is_open(ipc_port):
+            time.sleep(0.05)
+    return killed
+
+
 def stop_existing_core():
     token_path = os.path.join(APP_DIR, 'ipc.token')
-    if not os.path.exists(token_path):
-        return
-    try:
-        with open(token_path, 'r', encoding='utf-8') as f:
-            token = f.read().strip()
-        if not token:
-            return
-        with socket.create_connection((IPC_HOST, IPC_PORT), timeout=1.5) as sock:
-            sock.sendall((json.dumps({"type": "hello", "token": token}) + "\n").encode('utf-8'))
-            sock.sendall((json.dumps({"type": "shutdown"}) + "\n").encode('utf-8'))
-        time.sleep(0.5)
-    except OSError:
-        pass
+    if os.path.exists(token_path):
+        try:
+            with open(token_path, 'r', encoding='utf-8') as f:
+                token = f.read().strip()
+            if token:
+                with socket.create_connection((IPC_HOST, IPC_PORT), timeout=1.5) as sock:
+                    sock.sendall((json.dumps({"type": "hello", "token": token}) + "\n").encode('utf-8'))
+                    sock.sendall((json.dumps({"type": "shutdown"}) + "\n").encode('utf-8'))
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and _port_is_open(IPC_PORT):
+                    time.sleep(0.05)
+        except OSError:
+            pass
+
+    if _port_is_open(IPC_PORT):
+        _kill_stale_core_on_port(IPC_PORT)
 
 
 def _broadcast_env_change():
@@ -141,13 +198,13 @@ def register_background_service(Fore):
             winreg.KEY_SET_VALUE,
         ) as key:
             winreg.SetValueEx(key, 'YakishiCore', 0, winreg.REG_SZ, run_command)
-        print(Fore.GREEN + "[+] Yakishi Core arka plan servisi başlangıca eklendi.")
+        print(Fore.GREEN + "Yakishi Core arka plan servisi başlangıca eklendi.")
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         subprocess.Popen([pythonw_path, core_script], creationflags=creationflags)
-        print(Fore.GREEN + "[+] Arka plan servisi başlatıldı.")
+        print(Fore.GREEN + "Arka plan servisi başlatıldı.")
     except Exception as e:
-        print(Fore.RED + f"[-] Servis kaydı başarısız: {e}")
+        print(Fore.RED + f"Servis kaydı başarısız: {e}")
 
 
 def create_launcher(Fore):
@@ -183,9 +240,9 @@ def create_launcher(Fore):
                     new_path,
                 )
                 _broadcast_env_change()
-        print(Fore.GREEN + "[+] TerminalChat komutu kullanıcı PATH'ine eklendi.")
+        print(Fore.GREEN + "TerminalChat komutu kullanıcı PATH'ine eklendi.")
     except Exception as exc:
-        print(Fore.YELLOW + f"[!] PATH güncellenemedi ({exc}). Yine de '{bat_path}' ile çalıştırabilirsin.")
+        print(Fore.YELLOW + f"PATH güncellenemedi ({exc}). Yine de '{bat_path}' ile çalıştırabilirsin.")
 
 
 def main():
@@ -197,7 +254,7 @@ def main():
     setup_environment(Fore, Style)
     create_launcher(Fore)
     register_background_service(Fore)
-    print(Fore.GREEN + "\n[✓] Kurulum Tamamlandı! Yeni bir terminal açıp 'TerminalChat' yazarak girebilirsin.")
+    print(Fore.GREEN + "\nKurulum tamamlandı. Yeni bir terminal açıp 'TerminalChat' yazarak girebilirsin.")
 
 
 if __name__ == "__main__":
