@@ -481,6 +481,50 @@ class TestTerminalChatE2E(unittest.TestCase):
             user32.DestroyIcon.restype = wintypes.BOOL
             self.assertTrue(bool(user32.DestroyIcon(hicon)))
 
+    def test_mutual_version_verification(self):
+        # 1. HTTP GET /version returns JSON metadata
+        conn = http.client.HTTPConnection("127.0.0.1", self.relay.port, timeout=3)
+        conn.request("GET", "/version")
+        resp = conn.getresponse()
+        ver_info = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(ver_info["server_version"], server.SERVER_VERSION)
+        self.assertEqual(ver_info["protocol"], server.PROTOCOL_VERSION)
+
+        # 2. Local YakishiCore (v2.2) <-> local server.py (v2.2) reaches version_status == "verified"
+        core_a, cli_a, _, ack = self._spawn_core("Alice")
+        self.assertEqual(ack.get("core_version"), core.CLIENT_VERSION)
+        if ack.get("version_status") == "verified":
+            cli_a.send({"type": "status"})
+        verified_status = cli_a.wait_for(
+            lambda p: p.get("type") == "status" and p.get("version_status") == "verified",
+            timeout=5,
+        )
+        self.assertIsNotNone(verified_status)
+        self.assertEqual(verified_status.get("version"), server.SERVER_VERSION)
+
+        # 3. Server rejects incompatible older client with version_check + close code 4000
+        with ws_connect(self.relay_url, proxy=None) as old_ws:
+            old_ws.send(json.dumps({
+                "type": "verify_version",
+                "client_version": "1.0",
+                "protocol": server.PROTOCOL_VERSION,
+            }))
+            reply = json.loads(old_ws.recv(timeout=3))
+            self.assertEqual(reply["type"], "version_check")
+            self.assertFalse(reply["compatible"])
+            with self.assertRaises(ConnectionClosed) as ctx:
+                old_ws.recv(timeout=3)
+            self.assertIsNotNone(ctx.exception.rcvd)
+            self.assertEqual(ctx.exception.rcvd.code, 4000)
+
+        # 4. Client evaluates older server ("2.1") as server_older, and ("1.0") as incompatible
+        core_a._evaluate_server_version("2.1", min_client_ver="2.1", protocol=2)
+        self.assertEqual(core_a.version_status, "server_older")
+        core_a._evaluate_server_version("1.0", min_client_ver="1.0", protocol=2)
+        self.assertEqual(core_a.version_status, "incompatible")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,7 +76,7 @@ TerminalChat
 - **Yeni Kişi / Oda Ekle**: add a contact with a shared password of at least 12 characters (or leave empty to auto-generate one)
 - **Ayarlar**: centralized menu for **Profil Ayarları** (name & color), **Kişi Sil**, **Kişi Şifresi Değiştir**, **Bildirim Ayarları** (on/off, privacy preview toggle, sound, test notification), and **Sunucu ve Bağlantı Ayarları** (wake-up, custom relay URL, diagnostics)
 - **Çıkış**: close TerminalChat
-- **Automatic relay wake-up & keep-alive**: when `TerminalChat` starts, if the relay is sleeping/down it automatically wakes it and informs you once connected, and keeps sending lightweight HTTP keep-alive pings while `TerminalChat` remains open
+- **Automatic relay wake-up, keep-alive & mutual version verification**: when `TerminalChat` starts, it verifies client/server protocol compatibility in both directions, wakes the relay if sleeping, and keeps sending lightweight HTTP keep-alive pings while open
 - **Inside chat**:
   - `/geri` or `-back`: return to the main menu
   - `/durum`: refresh relay & peer status
@@ -108,7 +108,7 @@ After deploying, verify the relay is running the latest code by checking:
 
 ```bash
 curl -i https://<your-service>.onrender.com/
-# Expected: HTTP/1.1 200 OK and body "Yakishi Relay Alive (v2.1)"
+# Expected: HTTP/1.1 200 OK and body "Yakishi Relay Alive (v2.2)"
 ```
 
 If `GET /` returns `426 Upgrade Required`, Render is running an older/misconfigured server build and needs a fresh manual deploy from `main`.

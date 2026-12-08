@@ -25,6 +25,7 @@ from xml.sax.saxutils import escape as xml_escape
 import zlib
 
 from cryptography.fernet import Fernet, InvalidToken
+from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
 try:
@@ -54,6 +55,10 @@ DB_PATH = os.path.join(APP_DIR, 'history.db')
 TOKEN_PATH = os.path.join(APP_DIR, 'ipc.token')
 LOG_PATH = os.path.join(APP_DIR, 'core.log')
 
+CLIENT_VERSION = "2.2"
+PROTOCOL_VERSION = 2
+MIN_SERVER_VERSION = "2.1"
+
 DEFAULT_RELAY_URL = 'wss://terminal-chat-t08h.onrender.com'
 RELAY_URL = os.environ.get('YAKISHI_RELAY', DEFAULT_RELAY_URL)
 IPC_HOST = '127.0.0.1'                    # Güvenlik: sadece bu bilgisayara açık
@@ -77,6 +82,20 @@ def clean(value, limit=MAX_TEXT):
     if not isinstance(value, str):
         return ''
     return _UNSAFE.sub('', value).strip()[:limit]
+
+
+def parse_version(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lstrip("vV")
+    if not text:
+        return None
+    nums = []
+    for part in text.split("."):
+        if not part.isdigit():
+            return None
+        nums.append(int(part))
+    return tuple(nums)
 
 
 TOAST_APP_ID = 'Yakishi.TerminalChat'
@@ -362,6 +381,10 @@ class YakishiCore:
         self.relay_connected = False
         self.relay_error = None
         self.relay_version = None
+        self.version_status = "pending"
+        self.version_message = None
+        self._version_blocked = False
+        self._mismatch_notified = False
         self._outdated_warned = False
 
         cfg = self.load_config_dict()
@@ -837,6 +860,10 @@ class YakishiCore:
                 "relay_error": self.relay_error,
                 "relay_url": self.relay_url,
                 "version": self.relay_version,
+                "client_version": CLIENT_VERSION,
+                "core_version": CLIENT_VERSION,
+                "version_status": self.version_status,
+                "version_message": self.version_message,
                 "room": room[:8] if room else None,
             }
 
@@ -920,6 +947,10 @@ class YakishiCore:
                             "relay_error": snap["relay_error"],
                             "relay_url": snap["relay_url"],
                             "version": snap["version"],
+                            "core_version": CLIENT_VERSION,
+                            "client_version": CLIENT_VERSION,
+                            "version_status": snap["version_status"],
+                            "version_message": snap["version_message"],
                         })
                         continue
 
@@ -982,6 +1013,9 @@ class YakishiCore:
                                 self.relay_url = new_url
                                 self.relay_error = None
                                 self.relay_version = None
+                                self.version_status = "pending"
+                                self.version_message = None
+                                self._version_blocked = False
                                 url_changed = True
                         if url_changed:
                             self.logger.info("Röle adresi güncellendi: %s", new_url)
@@ -1004,6 +1038,8 @@ class YakishiCore:
                         self.send_to_cli({"type": "system", "content": "Örnek masaüstü bildirimi gönderildi."})
 
                     elif kind == "wake_relay":
+                        with self.state_lock:
+                            self._version_blocked = False
                         threading.Thread(target=self._handle_wake_relay, daemon=True).start()
 
                     elif kind == "status":
@@ -1107,7 +1143,13 @@ class YakishiCore:
 
     def join_room(self, room_hash, keep_others=True):
         if room_hash:
-            return self.relay_send({"type": "join", "room": room_hash, "keep_others": keep_others})
+            return self.relay_send({
+                "type": "join",
+                "room": room_hash,
+                "keep_others": keep_others,
+                "client_version": CLIENT_VERSION,
+                "protocol": PROTOCOL_VERSION,
+            })
         return False
 
     def subscribe_all_rooms(self):
@@ -1115,9 +1157,73 @@ class YakishiCore:
             rooms = list(self.rooms_map.keys())
             active = self.active_room
         if rooms:
-            self.relay_send({"type": "subscribe", "rooms": rooms})
+            self.relay_send({
+                "type": "subscribe",
+                "rooms": rooms,
+                "client_version": CLIENT_VERSION,
+                "protocol": PROTOCOL_VERSION,
+            })
         if active and active in rooms:
-            self.relay_send({"type": "join", "room": active, "keep_others": True})
+            self.relay_send({
+                "type": "join",
+                "room": active,
+                "keep_others": True,
+                "client_version": CLIENT_VERSION,
+                "protocol": PROTOCOL_VERSION,
+            })
+
+    def _evaluate_server_version(self, server_ver, min_client_ver=None, server_compatible=True, server_msg=None, protocol=None):
+        srv_tuple = parse_version(server_ver)
+        cli_tuple = parse_version(CLIENT_VERSION) or (2, 2)
+        min_srv_tuple = parse_version(MIN_SERVER_VERSION) or (2, 1)
+        min_cli_tuple = parse_version(min_client_ver) if min_client_ver else None
+
+        if (
+            not server_compatible
+            or (protocol is not None and protocol != PROTOCOL_VERSION)
+            or srv_tuple is None
+            or srv_tuple < min_srv_tuple
+            or (min_cli_tuple is not None and cli_tuple < min_cli_tuple)
+        ):
+            status = "incompatible"
+            msg = server_msg or f"Sürüm uyumsuzluğu: Kurulu sürüm v{CLIENT_VERSION}, sunucu sürümü v{server_ver or '?'}."
+        elif srv_tuple == cli_tuple:
+            status = "verified"
+            msg = f"Sürüm doğrulandı (v{CLIENT_VERSION})."
+        elif srv_tuple < cli_tuple:
+            status = "server_older"
+            msg = f"Kurulu sürüm v{CLIENT_VERSION}, sunucu sürümü v{server_ver}. Tam uyum için sunucuyu güncelleyin."
+        else:
+            status = "client_older"
+            msg = f"Sunucu v{server_ver} çalışıyor, kurulu sürüm v{CLIENT_VERSION}. Uygulamayı güncellemeniz önerilir."
+
+        should_notify = False
+        with self.state_lock:
+            self.relay_version = server_ver if isinstance(server_ver, str) else self.relay_version
+            self.version_status = status
+            self.version_message = msg
+            self._version_blocked = (status == "incompatible")
+            if status == "incompatible":
+                self.relay_error = msg
+            elif self.relay_error and "uyumsuz" in self.relay_error.lower():
+                self.relay_error = None
+            if status != "verified" and not self._mismatch_notified:
+                self._mismatch_notified = True
+                should_notify = True
+
+        self.send_to_cli(self._status_snapshot())
+        if status == "incompatible":
+            self.logger.warning("Sürüm uyumsuzluğu tespit edildi: %s", msg)
+            if should_notify:
+                self.send_to_cli({"type": "system", "content": msg})
+            with self.ws_lock:
+                if self.ws:
+                    try:
+                        self.ws.close()
+                    except Exception:
+                        pass
+        elif should_notify:
+            self.logger.info("Sürüm bilgisi: %s", msg)
 
     def _check_relay_ack(self, ws_ref):
         with self.ws_lock:
@@ -1129,15 +1235,17 @@ class YakishiCore:
             already_warned = self._outdated_warned
             if not has_ver and not already_warned:
                 self._outdated_warned = True
-                self.relay_error = "Sunucudan sürüm/oda onayı alınamadı (eski röle sürümü olabilir)."
+                self.version_status = "incompatible"
+                self.version_message = "Sunucu sürümü doğrulanamadı (eski veya uyumsuz sunucu)."
+                self.relay_error = self.version_message
         if not has_ver and not already_warned:
             self.logger.warning(
-                "Röle sunucusundan (%s) 4 saniye içinde ping/oda onayı gelmedi; sunucu eski olabilir.",
+                "Röle sunucusundan (%s) 4 saniye içinde ping/sürüm onayı gelmedi; sunucu eski olabilir.",
                 self.relay_url,
             )
             self.send_to_cli({
                 "type": "system",
-                "content": "Uyarı: Röle sunucusundan onay alınamıyor; sunucuda eski sürüm çalışıyor olabilir.",
+                "content": "Uyarı: Sunucu sürümü doğrulanamadı; sunucuda eski sürüm çalışıyor olabilir.",
             })
             self.send_to_cli(self._status_snapshot())
 
@@ -1153,11 +1261,30 @@ class YakishiCore:
 
         kind = packet.get("type")
 
+        if kind == "version_check":
+            self._evaluate_server_version(
+                packet.get("server_version"),
+                min_client_ver=packet.get("min_client_version"),
+                server_compatible=bool(packet.get("compatible", True)),
+                server_msg=packet.get("message"),
+                protocol=packet.get("protocol"),
+            )
+            return
+
         if kind == "pong":
             ver = packet.get("version")
             with self.state_lock:
-                self.relay_version = ver if isinstance(ver, str) else "2.1"
-                self.relay_error = None
+                pending = (self.version_status == "pending")
+            if pending:
+                self._evaluate_server_version(
+                    ver if isinstance(ver, str) else "2.1",
+                    min_client_ver=packet.get("min_client_version"),
+                    protocol=packet.get("protocol"),
+                )
+            else:
+                with self.state_lock:
+                    self.relay_version = ver if isinstance(ver, str) else self.relay_version
+                    self.relay_error = None
             return
 
         if kind == "joined":
@@ -1166,12 +1293,19 @@ class YakishiCore:
             ver = packet.get("version")
             send_status = False
             with self.state_lock:
-                self.relay_version = ver if isinstance(ver, str) else "2.1"
+                pending = (self.version_status == "pending")
+                self.relay_version = ver if isinstance(ver, str) else (self.relay_version or "2.1")
                 self.relay_error = None
                 if isinstance(room, str) and isinstance(peers, int):
                     self.room_peers[room] = peers
                 send_status = (room == self.active_room)
-            if send_status:
+            if pending:
+                self._evaluate_server_version(
+                    self.relay_version,
+                    min_client_ver=packet.get("min_client_version"),
+                    protocol=packet.get("protocol"),
+                )
+            elif send_status:
                 self.send_to_cli(self._status_snapshot())
             return
 
@@ -1180,14 +1314,21 @@ class YakishiCore:
             ver = packet.get("version")
             send_status = False
             with self.state_lock:
-                self.relay_version = ver if isinstance(ver, str) else "2.1"
+                pending = (self.version_status == "pending")
+                self.relay_version = ver if isinstance(ver, str) else (self.relay_version or "2.1")
                 self.relay_error = None
                 if isinstance(rooms_info, dict):
                     for r_id, count in rooms_info.items():
                         if isinstance(r_id, str) and isinstance(count, int):
                             self.room_peers[r_id] = count
                 send_status = self.active_room is not None
-            if send_status:
+            if pending:
+                self._evaluate_server_version(
+                    self.relay_version,
+                    min_client_ver=packet.get("min_client_version"),
+                    protocol=packet.get("protocol"),
+                )
+            elif send_status:
                 self.send_to_cli(self._status_snapshot())
             return
 
@@ -1289,10 +1430,23 @@ class YakishiCore:
                         self.relay_connected = True
                         self.relay_error = None
                         self.relay_version = None
+                        self.version_status = "pending"
+                        self.version_message = None
+                        self._version_blocked = False
+                        self._mismatch_notified = False
                         self._outdated_warned = False
                     delay = 2
                     self.logger.info("Röleye bağlanıldı: %s", self.relay_url)
-                    self.relay_send({"type": "ping"})
+                    self.relay_send({
+                        "type": "verify_version",
+                        "client_version": CLIENT_VERSION,
+                        "protocol": PROTOCOL_VERSION,
+                    })
+                    self.relay_send({
+                        "type": "ping",
+                        "client_version": CLIENT_VERSION,
+                        "protocol": PROTOCOL_VERSION,
+                    })
                     self.subscribe_all_rooms()
                     self.send_to_cli(self._status_snapshot(just_connected=True))
 
@@ -1304,6 +1458,17 @@ class YakishiCore:
                         if not self.running:
                             break
                         self.on_packet(raw)
+            except ConnectionClosed as exc:
+                rcvd_code = exc.rcvd.code if getattr(exc, 'rcvd', None) else None
+                if self.running:
+                    err_text = f"ConnectionClosed ({rcvd_code})" if rcvd_code else f"{type(exc).__name__}: {exc}"
+                    self.logger.warning("Röle bağlantısı kapandı (%s): %s", self.relay_url, err_text)
+                    with self.state_lock:
+                        if rcvd_code == 4000:
+                            self._version_blocked = True
+                            self.version_status = "incompatible"
+                        if not self.relay_error:
+                            self.relay_error = err_text
             except Exception as exc:
                 if self.running:
                     err_text = f"{type(exc).__name__}: {exc}"
@@ -1319,11 +1484,16 @@ class YakishiCore:
                     was_connected = self.relay_connected
                     self.relay_connected = False
                     self.room_peers.clear()
+                    blocked = self._version_blocked
                 if was_connected or self.relay_error:
                     self.send_to_cli(self._status_snapshot())
 
             if not self.running:
                 break
+            if blocked:
+                self.reconnect_event.wait(300)
+                self.reconnect_event.clear()
+                continue
             with self.cli_lock:
                 cli_open = self.cli_conn is not None
             wait_delay = min(delay, 5) if cli_open else delay

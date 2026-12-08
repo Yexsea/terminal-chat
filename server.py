@@ -14,7 +14,9 @@ from http import HTTPStatus
 from websockets.asyncio.server import broadcast, serve
 from websockets.exceptions import ConnectionClosed
 
-SERVER_VERSION = "2.1"
+SERVER_VERSION = "2.2"
+PROTOCOL_VERSION = 2
+MIN_CLIENT_VERSION = os.environ.get("MIN_CLIENT_VERSION", "2.1")
 
 # Render port atarsa onu kullan, yoksa 10000
 PORT = int(os.environ.get("PORT", 10000))
@@ -43,10 +45,56 @@ class RelayState:
 _default_state = RelayState()
 
 
+def parse_version(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lstrip("vV")
+    if not text:
+        return None
+    nums = []
+    for part in text.split("."):
+        if not part.isdigit():
+            return None
+        nums.append(int(part))
+    return tuple(nums)
+
+
+def evaluate_client_version(client_ver, protocol=None):
+    min_tuple = parse_version(MIN_CLIENT_VERSION) or (2, 1)
+    srv_tuple = parse_version(SERVER_VERSION) or (2, 2)
+
+    if protocol is not None and protocol != PROTOCOL_VERSION:
+        return False, False, f"Protokol uyumsuz (sunucu v{SERVER_VERSION}). Uygulamayı güncelleyin."
+
+    if client_ver is None:
+        if min_tuple <= (2, 1):
+            return True, False, f"İstemci sürümü bildirilmedi; sunucu v{SERVER_VERSION} çalışıyor, uygulamayı güncelleyin."
+        return False, False, f"Kurulu sürüm doğrulanamadı; en az v{MIN_CLIENT_VERSION} gerekli."
+
+    cli_tuple = parse_version(client_ver)
+    if cli_tuple is None or cli_tuple < min_tuple:
+        return False, False, f"Kurulu sürüm (v{client_ver}) sunucu (v{SERVER_VERSION}) ile uyumsuz. En az v{MIN_CLIENT_VERSION} gerekli."
+    if cli_tuple == srv_tuple:
+        return True, True, f"Sürüm doğrulandı (v{SERVER_VERSION})."
+    if cli_tuple < srv_tuple:
+        return True, False, f"Kurulu sürüm (v{client_ver}) eski; sunucu v{SERVER_VERSION} çalışıyor. Güncellemeniz önerilir."
+    return True, False, f"Kurulu sürüm (v{client_ver}), sunucu sürümünden (v{SERVER_VERSION}) daha yeni; sunucuyu güncelleyin."
+
+
 def health_check(connection, request):
     # Barındırma platformları (Render) servisi düz bir HTTP isteğiyle yoklar.
-    # WebSocket olmayan isteklere "ayaktayım" cevabı verilir.
+    # WebSocket olmayan isteklere "ayaktayım" veya sürüm bilgisi cevabı verilir.
     if request.headers.get("Upgrade", "").lower() != "websocket":
+        path = getattr(request, "path", "/").split("?", 1)[0]
+        if path == "/version":
+            return connection.respond(
+                HTTPStatus.OK,
+                json.dumps({
+                    "server_version": SERVER_VERSION,
+                    "min_client_version": MIN_CLIENT_VERSION,
+                    "protocol": PROTOCOL_VERSION,
+                }) + "\n",
+            )
         return connection.respond(HTTPStatus.OK, f"Yakishi Relay Alive (v{SERVER_VERSION})\n")
     return None
 
@@ -116,6 +164,27 @@ async def handler(ws, state=None):
     window, msg_count = time.monotonic(), 0
     logger.info("Client connected (active=%d)", len(state.active_connections))
 
+    async def _verify_or_reject(packet, always_reply=False):
+        client_ver = packet.get("client_version")
+        protocol = packet.get("protocol")
+        compatible, exact_match, msg = evaluate_client_version(client_ver, protocol)
+        if always_reply or not compatible:
+            await _send_json(ws, {
+                "type": "version_check",
+                "compatible": compatible,
+                "exact_match": exact_match,
+                "server_version": SERVER_VERSION,
+                "min_client_version": MIN_CLIENT_VERSION,
+                "protocol": PROTOCOL_VERSION,
+                "client_version": client_ver,
+                "message": msg,
+            })
+        if not compatible:
+            logger.warning("Incompatible client rejected (client=%s, protocol=%s)", client_ver, protocol)
+            await ws.close(code=4000, reason="Incompatible client version")
+            return False
+        return True
+
     try:
         async for raw in ws:
             if not isinstance(raw, str):
@@ -130,10 +199,24 @@ async def handler(ws, state=None):
 
             kind = packet.get("type")
 
-            if kind == "ping":
-                await _send_json(ws, {"type": "pong", "version": SERVER_VERSION})
+            if kind == "verify_version":
+                if not await _verify_or_reject(packet, always_reply=True):
+                    return
+
+            elif kind == "ping":
+                if "client_version" in packet or "protocol" in packet:
+                    if not await _verify_or_reject(packet, always_reply=False):
+                        return
+                await _send_json(ws, {
+                    "type": "pong",
+                    "version": SERVER_VERSION,
+                    "min_client_version": MIN_CLIENT_VERSION,
+                    "protocol": PROTOCOL_VERSION,
+                })
 
             elif kind == "join":
+                if not await _verify_or_reject(packet, always_reply=False):
+                    return
                 new_room = packet.get("room")
                 if not (isinstance(new_room, str) and ROOM_ID.match(new_room)):
                     continue
@@ -157,10 +240,14 @@ async def handler(ws, state=None):
                     "room": new_room,
                     "peers": peers_count,
                     "version": SERVER_VERSION,
+                    "min_client_version": MIN_CLIENT_VERSION,
+                    "protocol": PROTOCOL_VERSION,
                 })
                 logger.debug("Client joined room %s (peers=%d)", _short_room(new_room), peers_count)
 
             elif kind == "subscribe":
+                if not await _verify_or_reject(packet, always_reply=False):
+                    return
                 raw_rooms = packet.get("rooms")
                 if not isinstance(raw_rooms, list):
                     continue
@@ -186,6 +273,8 @@ async def handler(ws, state=None):
                     "type": "subscribed",
                     "rooms": room_counts,
                     "version": SERVER_VERSION,
+                    "min_client_version": MIN_CLIENT_VERSION,
+                    "protocol": PROTOCOL_VERSION,
                 })
 
             elif kind == "msg":

@@ -33,6 +33,7 @@ LOG_PATH = os.path.join(APP_DIR, 'core.log')
 IPC_HOST = '127.0.0.1'
 IPC_PORT = int(os.environ.get('YAKISHI_IPC_PORT', 65432))
 DEFAULT_RELAY_URL = 'wss://terminal-chat-t08h.onrender.com'
+CLIENT_VERSION = "2.2"
 MIN_PASSWORD = 12
 COLORS = ["RED", "GREEN", "YELLOW", "BLUE", "CYAN", "MAGENTA", "WHITE"]
 
@@ -206,6 +207,8 @@ class YakishiCLI:
         self.relay_connected = False
         self.relay_error = None
         self.relay_version = None
+        self.version_status = "pending"
+        self.version_message = None
         self.relay_url = None
         self.peers = None
         self.in_chat = False
@@ -295,6 +298,7 @@ class YakishiCLI:
         dots = ["   ", ".  ", ".. ", "..."]
         i = 0
         started_core = False
+        restarted_mismatch = False
         handshake_failures = 0
         deadline = time.monotonic() + timeout
 
@@ -311,6 +315,27 @@ class YakishiCLI:
                 ack = self._read_hello_ok(sock, timeout=3.0)
                 if not ack:
                     raise ConnectionRefusedError("Core onay vermedi")
+                if not restarted_mismatch and ack.get("core_version") != CLIENT_VERSION:
+                    restarted_mismatch = True
+                    sys.stdout.write("\r" + Fore.YELLOW + "Arka plan servisi güncel sürümle yenileniyor...")
+                    sys.stdout.flush()
+                    try:
+                        sock.sendall((json.dumps({"type": "shutdown"}) + "\n").encode('utf-8'))
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    wait_end = time.monotonic() + 1.0
+                    while time.monotonic() < wait_end and _port_is_open(IPC_PORT):
+                        time.sleep(0.05)
+                    if _port_is_open(IPC_PORT):
+                        _kill_stale_core_on_port(IPC_PORT)
+                    self.start_core_service()
+                    started_core = True
+                    time.sleep(0.2)
+                    continue
                 sock.settimeout(None)
                 self.sock = sock
                 self.ipc_alive = True
@@ -318,8 +343,10 @@ class YakishiCLI:
                     self.relay_connected = bool(ack.get("relay_connected"))
                     self.relay_error = ack.get("relay_error")
                     self.relay_version = ack.get("version")
+                    self.version_status = ack.get("version_status") or "pending"
+                    self.version_message = ack.get("version_message")
                     self.relay_url = ack.get("relay_url")
-                sys.stdout.write("\r" + " " * 36 + "\r")
+                sys.stdout.write("\r" + " " * 48 + "\r")
                 sys.stdout.flush()
                 return True
             except (OSError, FileNotFoundError):
@@ -419,6 +446,9 @@ class YakishiCLI:
                             self.peers = p.get("peers")
                             self.relay_error = p.get("relay_error")
                             self.relay_version = p.get("version") or self.relay_version
+                            self.version_status = p.get("version_status") or self.version_status
+                            if "version_message" in p:
+                                self.version_message = p.get("version_message")
                             self.relay_url = p.get("relay_url") or self.relay_url
                         if self.in_chat:
                             if p.get("just_connected") and not was_connected:
@@ -438,9 +468,44 @@ class YakishiCLI:
     def _relay_badge(self):
         with self.state_lock:
             connected = self.relay_connected
+            ver = self.relay_version
+            v_status = self.version_status
+        if v_status == "incompatible":
+            return Fore.RED + "Sürüm uyumsuz"
         if connected:
+            if v_status == "verified":
+                return Fore.GREEN + f"Sunucuya bağlanıldı (v{CLIENT_VERSION})"
+            if v_status in ("server_older", "client_older") and ver:
+                return Fore.YELLOW + f"Sunucuya bağlanıldı (Kurulu v{CLIENT_VERSION} / Sunucu v{ver})"
             return Fore.GREEN + "Sunucuya bağlanıldı"
         return Fore.YELLOW + "Sunucuya bağlanılıyor..."
+
+    def _print_connected_with_version(self):
+        wait_ver_end = time.monotonic() + 1.5
+        while self.ipc_alive and time.monotonic() < wait_ver_end:
+            with self.state_lock:
+                if self.version_status != "pending":
+                    break
+            time.sleep(0.05)
+
+        with self.state_lock:
+            v_status = self.version_status
+            v_msg = self.version_message
+
+        if v_status == "verified":
+            print(Fore.GREEN + f"Sunucuya bağlanıldı (Sürüm doğrulandı: v{CLIENT_VERSION}).")
+            time.sleep(0.7)
+        elif v_status in ("server_older", "client_older"):
+            print(Fore.GREEN + "Sunucuya bağlanıldı.")
+            if v_msg:
+                print(Fore.YELLOW + f"Sürüm uyarısı: {v_msg}")
+            time.sleep(1.5)
+        elif v_status == "incompatible":
+            print(Fore.RED + f"Sürüm doğrulaması başarısız: {v_msg or 'Sürüm uyumsuz.'}")
+            time.sleep(2.0)
+        else:
+            print(Fore.GREEN + "Sunucuya bağlanıldı.")
+            time.sleep(0.6)
 
     def ensure_relay_awake(self, max_wait=55.0):
         os.system('cls' if os.name == 'nt' else 'clear')
@@ -448,9 +513,14 @@ class YakishiCLI:
         time.sleep(0.15)
         with self.state_lock:
             already = self.relay_connected
+            v_status = self.version_status
+            v_msg = self.version_message
+        if v_status == "incompatible":
+            print(Fore.RED + f"Sürüm doğrulaması başarısız: {v_msg or 'Sürüm uyumsuz.'}")
+            time.sleep(2.0)
+            return
         if already:
-            print(Fore.GREEN + "Sunucuya bağlanıldı.")
-            time.sleep(0.6)
+            self._print_connected_with_version()
             return
 
         print(Fore.YELLOW + "Sunucu açılıyor...")
@@ -464,12 +534,19 @@ class YakishiCLI:
             while self.ipc_alive and (time.monotonic() - start) < max_wait:
                 with self.state_lock:
                     connected = self.relay_connected
+                    v_status = self.version_status
+                    v_msg = self.version_message
                     msg = self.wake_message or "Sunucuya bağlanılıyor..."
+                if v_status == "incompatible":
+                    sys.stdout.write("\r" + " " * max(last_len, 72) + "\r")
+                    sys.stdout.flush()
+                    print(Fore.RED + f"Sürüm doğrulaması başarısız: {v_msg or 'Sürüm uyumsuz.'}")
+                    time.sleep(2.0)
+                    return
                 if connected:
                     sys.stdout.write("\r" + " " * max(last_len, 72) + "\r")
                     sys.stdout.flush()
-                    print(Fore.GREEN + "Sunucuya bağlanıldı.")
-                    time.sleep(0.8)
+                    self._print_connected_with_version()
                     return
                 elapsed = int(time.monotonic() - start)
                 line = f"{msg} ({elapsed} sn)  [Atla: Ctrl+C]"
@@ -780,11 +857,24 @@ class YakishiCLI:
                 url = self.relay_url or self.config.get("relay_url") or DEFAULT_RELAY_URL
                 connected = self.relay_connected
                 ver = self.relay_version or "alınamadı"
+                v_status = self.version_status
+                v_msg = self.version_message
                 err = self.relay_error or "yok"
+            if v_status == "verified":
+                compat_text = Fore.GREEN + "Doğrulandı (tam uyumlu)"
+            elif v_status == "incompatible":
+                compat_text = Fore.RED + (v_msg or "Uyumsuz")
+            elif v_status in ("server_older", "client_older"):
+                compat_text = Fore.YELLOW + (v_msg or "Sürüm farkı var")
+            else:
+                compat_text = Fore.YELLOW + "Bekleniyor"
+
             print(Fore.GREEN + Style.BRIGHT + "--- SUNUCU VE BAĞLANTI ---")
             print(f"Röle Adresi : {url}")
             print(f"Durum       : {Fore.GREEN + 'Sunucuya bağlanıldı' if connected else Fore.YELLOW + 'Bağlı değil'}{Style.RESET_ALL}")
-            print(f"Sunucu Sürüm: {ver}")
+            print(f"Kurulu Sürüm: v{CLIENT_VERSION}")
+            print(f"Sunucu Sürüm: {('v' + ver) if ver != 'alınamadı' else ver}")
+            print(f"Sürüm Uyumu : {compat_text}{Style.RESET_ALL}")
             print(f"Son Hata    : {err}")
             print(f"Kayıtlı Kişi: {len(self.contacts)}")
             print(f"Log Dosyası : {LOG_PATH}")
