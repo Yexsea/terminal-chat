@@ -1,3 +1,5 @@
 colorama>=0.4.6
 cryptography>=42
 websockets>=15
+winrt-Windows.UI.Notifications>=3.0; sys_platform == "win32"
+winrt-Windows.Data.Xml.Dom>=3.0; sys_platform == "win32"

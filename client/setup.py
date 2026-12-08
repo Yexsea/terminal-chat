@@ -11,6 +11,10 @@ import winreg
 
 
 REQUIRED_PACKAGES = ["colorama>=0.4.6", "cryptography>=42", "websockets>=15"]
+OPTIONAL_WINDOWS_PACKAGES = [
+    "winrt-Windows.UI.Notifications>=3.0",
+    "winrt-Windows.Data.Xml.Dom>=3.0",
+]
 
 APP_DIR = os.environ.get('YAKISHI_APP_DIR') or os.path.join(
     os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'),
@@ -29,6 +33,13 @@ def install_requirements():
         except Exception:
             print(f"HATA: '{package}' kurulamadı. İnternet bağlantını ve Python pip kurulumunu kontrol et.")
             sys.exit(1)
+
+    if os.name == 'nt':
+        for package in OPTIONAL_WINDOWS_PACKAGES:
+            try:
+                subprocess.check_call([sys.executable, "-m", "pip", "install", package, "--quiet"])
+            except Exception:
+                print(f"Not: '{package}' kurulamadı; yerleşik Windows bildirim yedeği kullanılacak.")
 
 
 def resolve_pythonw():

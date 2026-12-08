@@ -16,7 +16,6 @@ import secrets
 import socket
 import sqlite3
 import struct
-import subprocess
 import threading
 import time
 import urllib.error
@@ -27,6 +26,17 @@ import zlib
 
 from cryptography.fernet import Fernet, InvalidToken
 from websockets.sync.client import connect
+
+try:
+    from winrt.windows.data.xml.dom import XmlDocument as _WinRTXmlDocument
+    from winrt.windows.ui.notifications import (
+        ToastNotification as _WinRTToastNotification,
+        ToastNotificationManager as _WinRTToastManager,
+    )
+except Exception:                         # PyWinRT yoksa yerel Win32 yedeği kullanılır
+    _WinRTXmlDocument = None
+    _WinRTToastNotification = None
+    _WinRTToastManager = None
 
 
 def _default_app_dir():
@@ -70,7 +80,6 @@ def clean(value, limit=MAX_TEXT):
 
 
 TOAST_APP_ID = 'Yakishi.TerminalChat'
-PS_FALLBACK_APP_ID = r'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
 
 
 def relay_http_url(ws_url):
@@ -85,15 +94,14 @@ def _png_chunk(tag, data):
     return struct.pack('>I', len(data)) + chunk + struct.pack('>I', zlib.crc32(chunk) & 0xFFFFFFFF)
 
 
-def _ensure_app_icon(icon_path):
-    """Creates a crisp 96x96 PNG terminal badge icon if missing, using stdlib only."""
-    if os.path.exists(icon_path):
-        return icon_path
-    size = 96
-    radius = 18
-    border = 4
+def _render_badge_pixels(size=96, bgra=False):
+    """Renders rounded emerald-bordered terminal badge pixels ('>_') in RGBA or BGRA."""
+    radius = max(4, size * 18 // 96)
+    border = max(2, size * 4 // 96)
+    inner_size = size - 2 * border
+    inner_radius = max(1, radius - border)
 
-    def _in_rounded_rect(px, py, box_size, r):
+    def _in_rect(px, py, box_size, r):
         if px < 0 or py < 0 or px >= box_size or py >= box_size:
             return False
         if px < r and py < r:
@@ -106,34 +114,43 @@ def _ensure_app_icon(icon_path):
             return (px - (box_size - 1 - r)) ** 2 + (py - (box_size - 1 - r)) ** 2 <= r * r
         return True
 
-    def _in_prompt_glyph(px, py):
-        # ">" chevron on left
-        if 24 <= px <= 46 and 28 <= py <= 64:
-            dy = abs(py - 46)
-            target_x = 44 - dy
-            if abs(px - target_x) <= 3:
-                return (52, 211, 153, 255)
-        # "_" cursor bar on right
-        if 50 <= px <= 72 and 58 <= py <= 64:
-            return (236, 253, 245, 255)
-        return None
+    def _pack(rgba):
+        if bgra:
+            return (rgba[2], rgba[1], rgba[0], rgba[3])
+        return rgba
 
-    inner_size = size - 2 * border
-    inner_radius = max(1, radius - border)
+    c_clear = (0, 0, 0, 0)
+    c_border = _pack((16, 185, 129, 255))
+    c_bg = _pack((15, 23, 42, 255))
+    c_prompt = _pack((52, 211, 153, 255))
+    c_cursor = _pack((236, 253, 245, 255))
+
     rows = []
     for y in range(size):
-        row = bytearray([0])  # filter type 0
+        row = bytearray()
+        ny = y * 96 / size
         for x in range(size):
-            if not _in_rounded_rect(x, y, size, radius):
-                row.extend((0, 0, 0, 0))
-            elif not _in_rounded_rect(x - border, y - border, inner_size, inner_radius):
-                row.extend((16, 185, 129, 255))
+            nx = x * 96 / size
+            if not _in_rect(x, y, size, radius):
+                row.extend(c_clear)
+            elif not _in_rect(x - border, y - border, inner_size, inner_radius):
+                row.extend(c_border)
+            elif 24 <= nx <= 46 and 28 <= ny <= 64 and abs(nx - (44 - abs(ny - 46))) <= 3.2:
+                row.extend(c_prompt)
+            elif 50 <= nx <= 72 and 58 <= ny <= 64:
+                row.extend(c_cursor)
             else:
-                glyph = _in_prompt_glyph(x, y)
-                row.extend(glyph if glyph else (15, 23, 42, 255))
+                row.extend(c_bg)
         rows.append(bytes(row))
+    return rows
 
-    raw_data = b"".join(rows)
+
+def _ensure_app_icon(icon_path):
+    """Creates a crisp 96x96 PNG terminal badge icon if missing, using stdlib only."""
+    if os.path.exists(icon_path):
+        return icon_path
+    size = 96
+    raw_data = b"".join(b"\x00" + row for row in _render_badge_pixels(size=size, bgra=False))
     ihdr = struct.pack('>IIBBBBB', size, size, 8, 6, 0, 0, 0)
     png_bytes = (
         b'\x89PNG\r\n\x1a\n'
@@ -149,7 +166,99 @@ def _ensure_app_icon(icon_path):
     return icon_path
 
 
-def _build_toast_xml(title, body, footer, icon_path=None, sound_enabled=True, protocol_enabled=True):
+def _create_badge_hicon(size=64):
+    """Creates a 64-bit-safe Windows HICON for the Win32 balloon notification fallback."""
+    if os.name != 'nt':
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class BITMAPV5HEADER(ctypes.Structure):
+        _fields_ = [
+            ('bV5Size', wintypes.DWORD),
+            ('bV5Width', wintypes.LONG),
+            ('bV5Height', wintypes.LONG),
+            ('bV5Planes', wintypes.WORD),
+            ('bV5BitCount', wintypes.WORD),
+            ('bV5Compression', wintypes.DWORD),
+            ('bV5SizeImage', wintypes.DWORD),
+            ('bV5XPelsPerMeter', wintypes.LONG),
+            ('bV5YPelsPerMeter', wintypes.LONG),
+            ('bV5ClrUsed', wintypes.DWORD),
+            ('bV5ClrImportant', wintypes.DWORD),
+            ('bV5RedMask', wintypes.DWORD),
+            ('bV5GreenMask', wintypes.DWORD),
+            ('bV5BlueMask', wintypes.DWORD),
+            ('bV5AlphaMask', wintypes.DWORD),
+            ('bV5CSType', wintypes.DWORD),
+            ('bV5Endpoints', ctypes.c_byte * 36),
+            ('bV5GammaRed', wintypes.DWORD),
+            ('bV5GammaGreen', wintypes.DWORD),
+            ('bV5GammaBlue', wintypes.DWORD),
+            ('bV5Intent', wintypes.DWORD),
+            ('bV5ProfileData', wintypes.DWORD),
+            ('bV5ProfileSize', wintypes.DWORD),
+            ('bV5Reserved', wintypes.DWORD),
+        ]
+
+    class ICONINFO(ctypes.Structure):
+        _fields_ = [
+            ('fIcon', wintypes.BOOL),
+            ('xHotspot', wintypes.DWORD),
+            ('yHotspot', wintypes.DWORD),
+            ('hbmMask', wintypes.HBITMAP),
+            ('hbmColor', wintypes.HBITMAP),
+        ]
+
+    gdi32 = ctypes.windll.gdi32
+    user32 = ctypes.windll.user32
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+    gdi32.CreateDIBSection.argtypes = [
+        wintypes.HDC, ctypes.POINTER(BITMAPV5HEADER), wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
+    ]
+    gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+    gdi32.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+    gdi32.CreateBitmap.restype = wintypes.HBITMAP
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    user32.CreateIconIndirect.argtypes = [ctypes.POINTER(ICONINFO)]
+    user32.CreateIconIndirect.restype = wintypes.HICON
+
+    hdr = BITMAPV5HEADER()
+    hdr.bV5Size = ctypes.sizeof(BITMAPV5HEADER)
+    hdr.bV5Width = size
+    hdr.bV5Height = -size
+    hdr.bV5Planes = 1
+    hdr.bV5BitCount = 32
+    hdr.bV5Compression = 3  # BI_BITFIELDS
+    hdr.bV5RedMask = 0x00FF0000
+    hdr.bV5GreenMask = 0x0000FF00
+    hdr.bV5BlueMask = 0x000000FF
+    hdr.bV5AlphaMask = 0xFF000000
+
+    bits = ctypes.c_void_p()
+    hdc = user32.GetDC(None)
+    hbm_color = gdi32.CreateDIBSection(hdc, ctypes.byref(hdr), 0, ctypes.byref(bits), None, 0)
+    user32.ReleaseDC(None, hdc)
+    if not hbm_color or not bits.value:
+        return None
+    hbm_mask = gdi32.CreateBitmap(size, size, 1, 1, None)
+    try:
+        pixel_bytes = b"".join(_render_badge_pixels(size=size, bgra=True))
+        ctypes.memmove(bits.value, pixel_bytes, len(pixel_bytes))
+        ii = ICONINFO(True, 0, 0, hbm_mask, hbm_color)
+        return user32.CreateIconIndirect(ctypes.byref(ii))
+    finally:
+        gdi32.DeleteObject(hbm_color)
+        if hbm_mask:
+            gdi32.DeleteObject(hbm_mask)
+
+
+def _build_toast_xml(title, body, footer, icon_path=None, sound_enabled=True):
     safe_title = xml_escape(title or "Yakishi Chat")
     safe_body = xml_escape(body or "")
     safe_footer = xml_escape(footer or "")
@@ -159,12 +268,6 @@ def _build_toast_xml(title, body, footer, icon_path=None, sound_enabled=True, pr
         uri = "file:///" + icon_path.replace("\\", "/").lstrip("/")
         image_xml = f'<image placement="appLogoOverride" hint-crop="circle" src="{xml_escape(uri)}"/>'
 
-    launch_attr = ' launch="yakishi://open" activationType="protocol"' if protocol_enabled else ""
-    actions_xml = (
-        '<actions><action content="Sohbeti Aç" activationType="protocol" arguments="yakishi://open"/></actions>'
-        if protocol_enabled
-        else ""
-    )
     audio_xml = (
         '<audio src="ms-winsoundevent:Notification.IM"/>'
         if sound_enabled
@@ -172,16 +275,15 @@ def _build_toast_xml(title, body, footer, icon_path=None, sound_enabled=True, pr
     )
 
     return (
-        f'<toast{launch_attr} duration="short">'
-        f'<visual><binding template="ToastGeneric">'
+        '<toast duration="short">'
+        '<visual><binding template="ToastGeneric">'
         f'<text>{safe_title}</text>'
         f'<text>{safe_body}</text>'
         f'<text placement="attribution">{safe_footer}</text>'
         f'{image_xml}'
-        f'</binding></visual>'
-        f'{actions_xml}'
+        '</binding></visual>'
         f'{audio_xml}'
-        f'</toast>'
+        '</toast>'
     )
 
 
@@ -281,8 +383,7 @@ class YakishiCore:
         self.ipc_token = secrets.token_hex(32)
         self._has_unique_idx = False
         self._last_skew_warn = 0.0
-        self._toast_app_id = PS_FALLBACK_APP_ID
-        self._protocol_registered = False
+        self._toast_app_id = TOAST_APP_ID
         self.init_db()
         if self.register_os_integration:
             self._ensure_toast_registration()
@@ -492,9 +593,30 @@ class YakishiCore:
         }, err
 
     # ---------------------------------------------------------------- notify
+    def _delete_legacy_protocol_key(self):
+        if os.name != 'nt':
+            return
+        try:
+            import winreg
+            for subkey in (
+                r'Software\Classes\yakishi\shell\open\command',
+                r'Software\Classes\yakishi\shell\open',
+                r'Software\Classes\yakishi\shell',
+                r'Software\Classes\yakishi',
+            ):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, subkey)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
     def _ensure_toast_registration(self):
         if os.name != 'nt':
             return
+        self._delete_legacy_protocol_key()
         try:
             _ensure_app_icon(self.icon_path)
         except Exception as exc:
@@ -513,37 +635,141 @@ class YakishiCore:
                     winreg.SetValueEx(key, 'IconUri', 0, winreg.REG_SZ, self.icon_path)
                 winreg.SetValueEx(key, 'IconBackgroundColor', 0, winreg.REG_SZ, 'FF0F172A')
             self._toast_app_id = TOAST_APP_ID
-
-            bat_path = os.path.join(self.app_dir, 'TerminalChat.bat')
-            if os.path.exists(bat_path):
-                launch_cmd = f'cmd.exe /c start "" "{bat_path}"'
-            else:
-                cli_path = os.path.join(self.app_dir, 'cli.py')
-                py_exe = os.path.join(os.path.dirname(os.sys.executable), 'python.exe')
-                if not os.path.exists(py_exe):
-                    py_exe = os.sys.executable
-                launch_cmd = f'cmd.exe /c start "" "{py_exe}" "{cli_path}"'
-
-            with winreg.CreateKeyEx(
-                winreg.HKEY_CURRENT_USER,
-                r'Software\Classes\yakishi',
-                0,
-                winreg.KEY_SET_VALUE,
-            ) as key:
-                winreg.SetValueEx(key, '', 0, winreg.REG_SZ, 'URL:Yakishi Terminal Chat')
-                winreg.SetValueEx(key, 'URL Protocol', 0, winreg.REG_SZ, '')
-            with winreg.CreateKeyEx(
-                winreg.HKEY_CURRENT_USER,
-                r'Software\Classes\yakishi\shell\open\command',
-                0,
-                winreg.KEY_SET_VALUE,
-            ) as key:
-                winreg.SetValueEx(key, '', 0, winreg.REG_SZ, launch_cmd)
-            self._protocol_registered = True
         except Exception as exc:
             self.logger.debug("Bildirim AppUserModelId kaydı yapılamadı: %s", exc)
-            self._toast_app_id = PS_FALLBACK_APP_ID
-            self._protocol_registered = False
+
+    def _show_winrt_toast(self, toast_xml):
+        if not _WinRTToastManager or not _WinRTXmlDocument or not _WinRTToastNotification:
+            return False
+        doc = _WinRTXmlDocument()
+        doc.load_xml(toast_xml)
+        toast = _WinRTToastNotification(doc)
+        toast.group = "YakishiChat"
+        if hasattr(type(_WinRTToastManager), "create_toast_notifier"):
+            notifier = _WinRTToastManager.create_toast_notifier(self._toast_app_id)
+        else:
+            notifier = _WinRTToastManager.create_toast_notifier_with_id(self._toast_app_id)
+        notifier.show(toast)
+        return True
+
+    def _show_win32_balloon_fallback(self, title, body, sound_enabled):
+        if os.name != 'nt':
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ('Data1', wintypes.DWORD),
+                ('Data2', wintypes.WORD),
+                ('Data3', wintypes.WORD),
+                ('Data4', ctypes.c_ubyte * 8),
+            ]
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [
+                ('style', wintypes.UINT),
+                ('lpfnWndProc', WNDPROC),
+                ('cbClsExtra', ctypes.c_int),
+                ('cbWndExtra', ctypes.c_int),
+                ('hInstance', wintypes.HINSTANCE),
+                ('hIcon', wintypes.HICON),
+                ('hCursor', wintypes.HANDLE),
+                ('hbrBackground', wintypes.HBRUSH),
+                ('lpszMenuName', wintypes.LPCWSTR),
+                ('lpszClassName', wintypes.LPCWSTR),
+            ]
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [
+                ('cbSize', wintypes.DWORD),
+                ('hWnd', wintypes.HWND),
+                ('uID', wintypes.UINT),
+                ('uFlags', wintypes.UINT),
+                ('uCallbackMessage', wintypes.UINT),
+                ('hIcon', wintypes.HICON),
+                ('szTip', wintypes.WCHAR * 128),
+                ('dwState', wintypes.DWORD),
+                ('dwStateMask', wintypes.DWORD),
+                ('szInfo', wintypes.WCHAR * 256),
+                ('uTimeoutOrVersion', wintypes.UINT),
+                ('szInfoTitle', wintypes.WCHAR * 64),
+                ('dwInfoFlags', wintypes.DWORD),
+                ('guidItem', GUID),
+                ('hBalloonIcon', wintypes.HICON),
+            ]
+
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+        kernel32 = ctypes.windll.kernel32
+
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.DefWindowProcW.restype = ctypes.c_ssize_t
+        user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        user32.RegisterClassW.restype = wintypes.ATOM
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.DestroyWindow.argtypes = [wintypes.HWND]
+        user32.DestroyWindow.restype = wintypes.BOOL
+        user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+        user32.UnregisterClassW.restype = wintypes.BOOL
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.DestroyIcon.restype = wintypes.BOOL
+        shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+        shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+        def _wnd_proc(hwnd, msg, wparam, lparam):
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        wnd_proc_cb = WNDPROC(_wnd_proc)
+        hinst = kernel32.GetModuleHandleW(None)
+        class_name = f"YakishiNotify_{secrets.token_hex(4)}"
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = wnd_proc_cb
+        wc.hInstance = hinst
+        wc.lpszClassName = class_name
+
+        atom = user32.RegisterClassW(ctypes.byref(wc))
+        if not atom:
+            return
+        hwnd = user32.CreateWindowExW(0, class_name, "YakishiChat", 0, 0, 0, 0, 0, None, None, hinst, None)
+        if not hwnd:
+            user32.UnregisterClassW(class_name, hinst)
+            return
+
+        hicon = _create_badge_hicon(64)
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = 0x00000002 | 0x00000004 | 0x00000010  # NIF_ICON | NIF_TIP | NIF_INFO
+        nid.hIcon = hicon
+        nid.szTip = "Yakishi Terminal Chat"
+        nid.szInfoTitle = (title or "Yakishi Chat")[:63]
+        nid.szInfo = (body or "")[:255]
+        flags = 0x00000004 | 0x00000020  # NIIF_USER | NIIF_LARGE_ICON
+        if not sound_enabled:
+            flags |= 0x00000010          # NIIF_NOSOUND
+        nid.dwInfoFlags = flags
+        nid.hBalloonIcon = hicon
+
+        try:
+            shell32.Shell_NotifyIconW(0x00000000, ctypes.byref(nid))  # NIM_ADD
+            time.sleep(4.0)
+            shell32.Shell_NotifyIconW(0x00000002, ctypes.byref(nid))  # NIM_DELETE
+        finally:
+            user32.DestroyWindow(hwnd)
+            user32.UnregisterClassW(class_name, hinst)
+            if hicon:
+                user32.DestroyIcon(hicon)
 
     def _send_toast_sync(self, sender, content, room_label=None):
         with self.notify_lock:
@@ -563,32 +789,15 @@ class YakishiCore:
                     footer=footer,
                     icon_path=self.icon_path,
                     sound_enabled=self.notification_sound,
-                    protocol_enabled=self._protocol_registered,
                 )
-                xml_b64 = base64.b64encode(toast_xml.encode('utf-8')).decode('ascii')
-                app_id = self._toast_app_id.replace("'", "''")
-                ps_script = (
-                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
-                    "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null\n"
-                    f"$xml = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{xml_b64}'))\n"
-                    "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
-                    "$doc.LoadXml($xml)\n"
-                    "$toast = [Windows.UI.Notifications.ToastNotification]::new($doc)\n"
-                    "$toast.Group = 'YakishiChat'\n"
-                    f"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{app_id}').Show($toast)\n"
-                )
-                encoded_cmd = base64.b64encode(ps_script.encode('utf-16le')).decode('ascii')
-                creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-                subprocess.run(
-                    ['powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded_cmd],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=10,
-                    creationflags=creationflags,
-                )
+                if not self._show_winrt_toast(toast_xml):
+                    self._show_win32_balloon_fallback(title, body, self.notification_sound)
             except Exception as exc:
-                self.logger.debug("Masaüstü bildirimi gösterilemedi: %s", exc)
+                self.logger.debug("WinRT bildirimi başarısız, Win32 yedeği deneniyor: %s", exc)
+                try:
+                    self._show_win32_balloon_fallback(title, body, self.notification_sound)
+                except Exception as fallback_exc:
+                    self.logger.debug("Masaüstü bildirimi gösterilemedi: %s", fallback_exc)
 
     def show_notification(self, sender, content, room_label=None, force=False):
         if os.name != 'nt':

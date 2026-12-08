@@ -423,7 +423,20 @@ class TestTerminalChatE2E(unittest.TestCase):
             if old_env_relay is not None:
                 os.environ["YAKISHI_RELAY"] = old_env_relay
 
-    def test_toast_icon_and_xml_generation(self):
+    def test_toast_icon_xml_hicon_and_no_subprocess_in_core(self):
+        # Verify core.py never imports subprocess or launches powershell
+        core_path = os.path.join(CLIENT_DIR, "core.py")
+        with open(core_path, "r", encoding="utf-8") as f:
+            core_src = f.read()
+        self.assertNotIn("powershell", core_src.lower())
+        core_tree = ast.parse(core_src, filename=core_path)
+        for node in ast.walk(core_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name, "subprocess")
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, "subprocess")
+
         td = tempfile.TemporaryDirectory()
         self.tmp_dirs.append(td)
         icon_path = os.path.join(td.name, "icon.png")
@@ -440,13 +453,11 @@ class TestTerminalChatE2E(unittest.TestCase):
             footer="Şifreli sohbet • 14:15",
             icon_path=icon_path,
             sound_enabled=True,
-            protocol_enabled=True,
         )
         root = ET.fromstring(xml_rich)
-        self.assertEqual(root.attrib.get("activationType"), "protocol")
+        self.assertEqual(root.attrib.get("duration"), "short")
         self.assertIn("ToastGeneric", xml_rich)
         self.assertIn("appLogoOverride", xml_rich)
-        self.assertIn("Sohbeti Aç", xml_rich)
         self.assertIn("ms-winsoundevent:Notification.IM", xml_rich)
 
         xml_silent = core._build_toast_xml(
@@ -455,12 +466,20 @@ class TestTerminalChatE2E(unittest.TestCase):
             footer="Şifreli sohbet • 14:16",
             icon_path=None,
             sound_enabled=False,
-            protocol_enabled=False,
         )
-        root_silent = ET.fromstring(xml_silent)
-        self.assertIsNone(root_silent.attrib.get("activationType"))
+        ET.fromstring(xml_silent)
         self.assertIn('silent="true"', xml_silent)
-        self.assertNotIn("Sohbeti Aç", xml_silent)
+
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            hicon = core._create_badge_hicon(64)
+            self.assertTrue(bool(hicon))
+            user32 = ctypes.windll.user32
+            user32.DestroyIcon.argtypes = [wintypes.HICON]
+            user32.DestroyIcon.restype = wintypes.BOOL
+            self.assertTrue(bool(user32.DestroyIcon(hicon)))
 
 
 if __name__ == "__main__":

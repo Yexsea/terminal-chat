@@ -17,7 +17,7 @@ Type `TerminalChat` in any terminal, pick a contact and start talking. Messages 
 - **Encrypted on your machine**: messages, sender names and colors are encrypted with a key derived from a password you share with your contact; the relay server only ever forwards ciphertext
 - **Hardened by design**: slow, salted key derivation, a locked local service, contacts protected by Windows DPAPI, replay protection and terminal-safe output (see *Security*)
 - **Always on**: a windowless background service starts with Windows, subscribes to all saved contact rooms, keeps receiving messages even when no chat window is open
-- **Desktop notifications** for new messages while the chat window is closed on that room (native Windows 10/11 `ToastGeneric` notifications with app icon, sound toggle, privacy preview mode, and click-to-open action)
+- **Desktop notifications** for new messages while the chat window is closed on that room (in-process Windows 10/11 `ToastGeneric` notifications via `pywinrt` with custom app icon, sound toggle, privacy preview mode, and pure Win32 fallback — zero PowerShell/subprocess triggers)
 - **Live presence & timestamps**: see whether your peer is currently online in the room and view local timestamps on messages
 - **History**: every conversation is saved locally in SQLite, still encrypted, and shown when you reopen the chat
 - **Works offline gracefully**: the service reconnects by itself with instant wake-up when you open a chat
