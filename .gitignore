@@ -4,3 +4,4 @@ contacts.dat
 history.db
 ipc.token
 __pycache__/
+.venv/
