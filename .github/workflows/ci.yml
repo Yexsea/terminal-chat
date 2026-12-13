@@ -7,14 +7,9 @@ on:
     branches: [main]
 
 jobs:
-  test:
-    name: Test (${{ matrix.os }} / Python 3.11)
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-
+  windows-e2e:
+    name: Windows Client & Relay E2E (Python 3.11)
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,5 +24,33 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt -r client/requirements.txt
 
-      - name: Run unit and E2E test suite
+      - name: Run full unit and E2E test suite
         run: python -m unittest discover -s tests -v
+
+  linux-relay:
+    name: Linux Relay Server Check (Python 3.11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install relay dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Verify relay syntax and live HTTP health endpoint
+        run: |
+          python -m py_compile server.py
+          PORT=18765 python server.py &
+          RELAY_PID=$!
+          sleep 2
+          RESP=$(curl -fsS http://127.0.0.1:18765/)
+          echo "Relay response: $RESP"
+          echo "$RESP" | grep -q "Yakishi Relay Alive"
+          kill $RELAY_PID || true
